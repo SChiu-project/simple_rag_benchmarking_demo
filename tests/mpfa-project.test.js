@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createDefaults } from '../lib/defaults.js';
 import { MPFA_PAGES, MPFA_PROJECT_NAME, MPFA_SYSTEM_PROMPT, mpfaDocuments, mpfaRows } from '../lib/mpfa-project.js';
 import { extractPDFText } from '../lib/pdf-text.js';
-import { QUESTIONS, V0_PROMPT } from '../lib/variant-bank.js';
+import { CLEAN_RULES, QUESTIONS, V0_PROMPT } from '../lib/variant-bank.js';
 import { ALLOWED_MODEL_IDS, DEFAULT_MODEL_ID, defaultModelId, isModelAllowed } from '../lib/model-config.js';
 import { LIMITS } from '../lib/limits.js';
 
@@ -99,6 +99,13 @@ test('the MPFA template accepts a different project name and rejects unknown tem
   assert.equal(blank.data.defaults.systemPrompt, 'You are a customer service assistant powered by retrieval-augmented generation (RAG).');
   assert.deepEqual(blank.data.defaults.rows, []);
   assert.deepEqual(blank.data.defaults.documents, []);
+});
+
+test('the Part 3 hotline rule matches the knowledge base rather than the Builder placeholder', () => {
+  assert.ok(CLEAN_RULES.OP4.A.includes('2918 0102'));
+  assert.ok(CLEAN_RULES.OP4.B.includes('2918 0102'));
+  assert.ok(CLEAN_RULES.OP4.B.includes('Sat 9:00–13:00'));
+  assert.ok(!JSON.stringify(CLEAN_RULES).includes('2345 6789'));
 });
 
 test('the bench allows exactly Qwen 3.8 Flash and DeepSeek V4.1 Flash 1017', () => {
