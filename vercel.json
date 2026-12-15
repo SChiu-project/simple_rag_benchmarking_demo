@@ -8,6 +8,12 @@
     "api/defaults.js": {
       "maxDuration": 60,
       "includeFiles": "node_modules/{pdfjs-dist/legacy/build/{pdf,pdf.worker}.mjs,@napi-rs/canvas*/**}"
+    },
+    "api/sessions.js": {
+      "maxDuration": 60
+    },
+    "api/evaluate.js": {
+      "maxDuration": 60
     }
   }
 }

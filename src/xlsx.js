@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx';
 import { Unzip, UnzipInflate, unzipSync } from 'fflate';
 import { LIMITS } from '../lib/limits.js';
-import { questionsToRows } from './csv.js';
+import { QuestionImportError, questionsToRows } from './csv.js';
 
 class WorkbookImportError extends Error {}
 const reject = message => { throw new WorkbookImportError(message); };
@@ -55,20 +55,45 @@ export function rowsFromXLSX(buffer) {
     const populated = cells.filter(({ cell }) => cell.v != null && String(cell.v).trim() !== '');
     if (!populated.length) reject('The first worksheet is empty.');
     const headerRow = Math.min(...populated.map(({ address }) => address.r));
-    const header = populated.filter(({ address, cell }) => address.r === headerRow && typeof cell.v === 'string' && cell.v.trim().toLowerCase() === 'input').sort((a, b) => a.address.c - b.address.c)[0];
+    const headerCells = populated.filter(({ address, cell }) => address.r === headerRow && typeof cell.v === 'string');
+    const header = headerCells.filter(({ cell }) => cell.v.trim().toLowerCase() === 'input').sort((a, b) => a.address.c - b.address.c)[0];
     if (!header) reject('Could not find the required column named "input" in the first worksheet.');
     const column = header.address.c;
     if ((sheet['!merges'] || []).some(range => range.s.c <= column && range.e.c >= column && range.e.r >= headerRow)) reject('Merged cells in the input column are not supported. Unmerge them before importing.');
+    const headerKey = value => value.trim().toLowerCase().replace(/\s+/g, '_');
+    // Same column names as the CSV importer: must_include -> mustInclude, and so on.
+    const CRITERIA_COLUMNS = { op: 'op', expected: 'expected', must_include: 'mustInclude', must_not_include: 'mustNotInclude', weight: 'weight', script: 'script' };
+    const columns = new Map();
+    for (const { address, cell } of headerCells.sort((a, b) => a.address.c - b.address.c)) {
+      const key = CRITERIA_COLUMNS[headerKey(cell.v)];
+      if (key && address.c !== column && !columns.has(key)) columns.set(key, address.c);
+    }
+    // Criteria columns are only read when the sheet is a criteria sheet (it has `op`),
+    // so older question-only workbooks keep importing exactly as before.
+    const criteria = columns.has('op');
+    const extrasAt = row => {
+      if (!criteria) return {};
+      const extras = {};
+      for (const [key, index] of columns) {
+        const cell = sheet[XLSX.utils.encode_cell({ r: row, c: index })];
+        if (!cell || cell.v == null || String(cell.v).trim() === '') continue;
+        if (Object.hasOwn(cell, 'f') || Object.hasOwn(cell, 'F')) reject('Formulas in criteria columns are not supported. Paste plain text values before importing.');
+        if (typeof cell.v !== 'string' && typeof cell.v !== 'number') reject('Criteria cells must be plain text or numbers.');
+        extras[key] = typeof cell.v === 'number' ? String(cell.v) : cell.v;
+      }
+      return extras;
+    };
     const questions = [];
+    const extras = [];
     for (const { address, cell } of cells.filter(({ address }) => address.c === column && address.r >= headerRow).sort((a, b) => a.address.r - b.address.r)) {
       if (Object.hasOwn(cell, 'f') || Object.hasOwn(cell, 'F')) reject('Formulas in the input column are not supported. Paste plain text values before importing.');
       if (address.r === headerRow || cell.v == null) continue;
       if (typeof cell.v !== 'string' || !['s', 'str'].includes(cell.t)) reject('Each input question must be plain text, not a number, date, boolean or error.');
-      if (cell.v.trim()) questions.push(cell.v.trim());
+      if (cell.v.trim()) { questions.push(cell.v.trim()); extras.push(extrasAt(address.r)); }
     }
-    return questionsToRows(questions);
+    return questionsToRows(questions, index => extras[index]);
   } catch (error) {
-    if (error instanceof WorkbookImportError || /^(Import at most|Each question|Every input)/.test(error.message)) throw error;
+    if (error instanceof WorkbookImportError || error instanceof QuestionImportError) throw error;
     throw new WorkbookImportError('Could not read this XLSX file. Use a valid, unencrypted .xlsx workbook.');
   }
 }
