@@ -12,3 +12,15 @@ export async function readXLSXFile(file) {
     worker.postMessage(buffer, [buffer]);
   });
 }
+
+export async function readXLSXText(file, maxChars) {
+  const buffer = await file.arrayBuffer();
+  return new Promise((resolve, reject) => {
+    const worker = new XLSXWorker();
+    const finish = (error, text) => { clearTimeout(timer); worker.terminate(); error ? reject(error) : resolve(text); };
+    const timer = setTimeout(() => finish(new Error('Reading the workbook took too long. Use a smaller, simpler workbook.')), LIMITS.xlsxTimeoutMs);
+    worker.onmessage = event => finish(event.data.error ? new Error(event.data.error) : null, event.data.text);
+    worker.onerror = () => finish(new Error('Could not read this XLSX file. Use a smaller, valid workbook.'));
+    worker.postMessage({ mode: 'text', buffer, maxChars }, [buffer]);
+  });
+}

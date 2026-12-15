@@ -12,6 +12,9 @@ import { runChecks } from '../lib/checks.js';
 import InterviewPanel from './InterviewPanel.jsx';
 import TuneWorkspace from './TuneWorkspace.jsx';
 import EvalReport from './EvalReport.jsx';
+import CommentsPanel from './CommentsPanel.jsx';
+import { readCandidateDocument } from './docs.js';
+import { flagsFromReview, REVIEW_LIMITS } from '../lib/review-core.js';
 
 const criteriaFields = row => ({ op: row.op, expected: row.expected, mustInclude: row.mustInclude, mustNotInclude: row.mustNotInclude, script: row.script, weight: row.weight });
 const queued = row => ({ id: row.id, input: row.input, ...criteriaFields(row), provenance: null, adminSaved: false, status: 'queued', response: '', error: '', elapsedMs: null, usage: null, truncated: false, finishReason: null });
@@ -107,6 +110,15 @@ export default function App() {
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [timerRunning, setTimerRunning] = useState(false);
   const timerDone = useRef(false);
+  // Requirements review: the candidate's documents (kept in this page only) and the
+  // LLM-generated prompt-tuning comments with their checks.
+  const [review, setReview] = useState(null);
+  const reviewRef = useRef(null);
+  const [reviewDocs, setReviewDocs] = useState({ requirements: null, uat: null });
+  const [reviewBusy, setReviewBusy] = useState('');
+  const [reviewError, setReviewError] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyError, setVerifyError] = useState('');
 
   const busy = running || importing || saving || creating || deleting || defaultsLoading || sessionBusy;
   const locked = busy || !defaultsReady || !project;
@@ -155,6 +167,7 @@ export default function App() {
     documentsRef.current.forEach(doc => { if (doc.url.startsWith('blob:')) URL.revokeObjectURL(doc.url); });
     setDefaultsLoading(true); setDefaultsReady(false); setDefaultsError(''); setProject(null); setPrompt(''); setDocuments([]); setRows([]); setSnapshot(null); setNotice({ text: '', error: false }); setSaveStatus('');
     setSession(null); setSessionRun(null); setSessionFlags(emptyFlags()); setSessionError('');
+    applyReview(null); setReviewDocs({ requirements: null, uat: null }); setReviewError(''); setVerifyError(''); setView('tune');
     try {
       const data = await readResponse(await fetch(id ? `/api/defaults?project=${encodeURIComponent(id)}` : '/api/defaults', { cache: 'no-store', signal: controller.signal }));
       if (sequence !== loadSequence.current) return;
@@ -201,7 +214,7 @@ export default function App() {
     try {
       const data = await readResponse(await fetch(`/api/sessions?project=${encodeURIComponent(id)}&session=${encodeURIComponent(sessionId)}`, { cache: 'no-store' }));
       const record = data.session;
-      setSession(record); setSessionFlags(record.flags);
+      setSession(record); setSessionFlags(record.flags); applyReview(record.review ?? null);
       const latest = record.promptVersions.at(-1);
       if (latest) setPrompt(latest.prompt);
       const latestRun = record.runs.at(-1);
@@ -223,10 +236,11 @@ export default function App() {
   }
   async function createSession() {
     if (!interviewer || !project) return;
+    if (!review) { setReviewError('Generate the prompt-tuning comments first.'); return; }
     setSessionBusy(true); setSessionError('');
     try {
-      const data = await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'create', projectId: project.id, projectName: project.name, flags: sessionFlags, basePrompt: prompt || SAMPLE_PROMPT }) }));
-      setSession(data.session); setSessionFlags(data.session.flags); setSessionRun(null);
+      const data = await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'create', projectId: project.id, projectName: project.name, review, basePrompt: prompt || SAMPLE_PROMPT }) }));
+      setSession(data.session); setSessionFlags(data.session.flags); applyReview(data.session.review); setSessionRun(null);
       setView('tune');
       const url = new URL(location.href); url.searchParams.set('project', project.id); url.searchParams.set('session', data.session.sessionId); history.replaceState({}, '', url);
       setRows(current => current.length ? current : bankRows());
@@ -235,15 +249,59 @@ export default function App() {
     } catch (error) { setSessionError(error.message); }
     finally { setSessionBusy(false); }
   }
-  async function saveSessionFlags() {
-    if (!session || !interviewer) return;
-    setSessionBusy(true); setSessionError('');
+  function applyReview(next) {
+    reviewRef.current = next; setReview(next);
+    if (next) setSessionFlags(flagsFromReview(next));
+  }
+  async function saveReview(next = reviewRef.current, quiet = false) {
+    if (!session || !interviewer || !next) return;
+    if (!quiet) setSessionBusy(true);
+    setSessionError('');
     try {
-      const data = await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'save', projectId: session.projectId, projectName: session.projectName, sessionId: session.sessionId, flags: sessionFlags }) }));
+      const data = await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'save', projectId: session.projectId, projectName: session.projectName, sessionId: session.sessionId, review: next }) }));
       setSession(data.session); setSessionFlags(data.session.flags);
-      setNotice({ text: `Flags saved. ${data.handout.counts.clean} clean, ${data.handout.counts.gap} gap, ${data.handout.counts.conflict} conflict.`, error: false });
-    } catch (error) { setSessionError(error.message); }
-    finally { setSessionBusy(false); }
+      if (!quiet) setNotice({ text: `Review saved. ${data.handout.counts.clean} clean, ${data.handout.counts.gap} gap, ${data.handout.counts.conflict} conflict.`, error: false });
+    } catch (error) { setSessionError(`The review could not be saved to the session: ${error.message}`); }
+    finally { if (!quiet) setSessionBusy(false); }
+  }
+  async function readReviewFile(kind, file) {
+    setReviewBusy('reading'); setReviewError('');
+    try {
+      const doc = await readCandidateDocument(file);
+      setReviewDocs(current => ({ ...current, [kind]: doc }));
+    } catch (error) { setReviewError(`${file.name}: ${error.message}`); }
+    finally { setReviewBusy(''); }
+  }
+  function editReviewText(kind, text) {
+    setReviewDocs(current => ({ ...current, [kind]: text ? { name: current[kind]?.name ?? null, text: text.slice(0, REVIEW_LIMITS.sourceChars) } : null }));
+  }
+  async function generateComments() {
+    const { requirements, uat } = reviewDocs;
+    if (!requirements?.text?.trim() || !uat?.text?.trim()) { setReviewError('Upload or paste both the finalised requirements and the UAT plan.'); return; }
+    setReviewBusy('comments'); setReviewError(''); setVerifyError('');
+    try {
+      const data = await readResponse(await fetch('/api/review', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'comments', requirements: requirements.text, uat: uat.text, requirementsName: requirements.name, uatName: uat.name, prompt }) }));
+      applyReview(data.review);
+      if (session && interviewer) await saveReview(data.review, true);
+    } catch (error) { setReviewError(error.message); }
+    finally { setReviewBusy(''); }
+  }
+  async function verifyComments(caseRows, promptUsed, runId = null) {
+    const current = reviewRef.current;
+    if (!current) return;
+    setVerifyBusy(true); setVerifyError('');
+    try {
+      const data = await readResponse(await fetch('/api/review', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        action: 'verify', comments: current.comments, prompt: promptUsed, runId,
+        cases: caseRows.map(row => ({ id: row.id, input: row.input, response: row.response ?? '', error: row.error ?? '' })),
+      }) }));
+      // Comments may have been regenerated while the check ran; drop a stale result.
+      if (reviewRef.current !== current) return;
+      const next = { ...current, verifications: [...(current.verifications ?? []), data.verification].slice(-REVIEW_LIMITS.verifications) };
+      applyReview(next);
+      if (session && interviewer) await saveReview(next, true);
+    } catch (error) { setVerifyError(error.message); }
+    finally { setVerifyBusy(false); }
   }
   async function deleteSession() {
     if (!session || !interviewer) return;
@@ -251,7 +309,7 @@ export default function App() {
     setSessionBusy(true); setSessionError('');
     try {
       await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete', projectId: session.projectId, projectName: session.projectName, sessionId: session.sessionId, confirm: session.sessionId }) }));
-      setSession(null); setSessionRun(null); setSessionFlags(emptyFlags()); setView('tune');
+      setSession(null); setSessionRun(null); setSessionFlags(emptyFlags()); applyReview(null); setView('tune');
       const url = new URL(location.href); url.searchParams.delete('session'); history.replaceState({}, '', url);
       void loadSessionList(session.projectId);
     } catch (error) { setSessionError(error.message); }
@@ -268,7 +326,8 @@ export default function App() {
       setSession(data.session); setSessionFlags(data.session.flags); setSessionRun(data.run);
       setRows(data.run.cases.map(item => rowFromCase(item, data.run, { id: session.projectId, name: session.projectName })));
       setNotice({ text: `Run saved to session ${session.sessionId}. ${data.run.passCount}/${data.run.caseCount} pass.`, error: false });
-    } catch (error) { setNotice({ text: `Run finished but could not be saved: ${error.message}`, error: true }); }
+      return data.run;
+    } catch (error) { setNotice({ text: `Run finished but could not be saved: ${error.message}`, error: true }); return null; }
   }
   async function saveRunEvaluation(rowId, evaluation) {
     setRows(current => current.map(row => row.id === rowId ? { ...row, evaluation } : row));
@@ -455,10 +514,11 @@ export default function App() {
     if (sequence !== loadSequence.current) return;
     active.current = false; setRunning(false);
     setNotice({ text: stopRequested.current ? 'Stopped. Unfinished cases remain queued. Requests already accepted by a provider may still be billed.' : 'Benchmark finished. Review responses and usage below.', error: false });
-    if (session && results.size && list.length === rows.length && list.every(row => results.has(row.id))) {
-      // Only a complete sweep is stored, so a saved run never mixes answers from two prompts.
+    if (results.size && list.length === rows.length && list.every(row => results.has(row.id))) {
+      // Only a complete sweep is stored or checked, so neither mixes answers from two prompts.
       const finalRows = list.map(row => ({ ...row, ...results.get(row.id) }));
-      await appendRun(finalRows);
+      const run = session ? await appendRun(finalRows) : null;
+      if (sequence === loadSequence.current && reviewRef.current) await verifyComments(finalRows, runSnapshot.systemPrompt, run?.id ?? null);
     }
   }
   function stop() { stopRequested.current = true; controllers.current.forEach(controller => controller.abort()); }
@@ -473,7 +533,7 @@ export default function App() {
     const node = document.createElement('section');
     node.id = 'handout-print';
     node.className = 'handout-print';
-    node.innerHTML = `<h1>Part 3 — Prompt Tuning</h1><p>Time: 15 min tune · 5 min explain · Tool: Prompt Bench (we log you in)</p><h2>The situation</h2><p>MPF Assistant goes live next week. The client team sent the instructions below for how the bot must behave. The current system prompt (v0), written for an earlier pilot, does not follow them. Write a system prompt that follows the client's instructions and passes the test questions. The knowledge base (2 MPFA pages: Full Portability, MPFA Mobile Apps) is already loaded.</p><h2>Client instructions for MPF Assistant</h2><ol>${(handout?.instructions ?? []).map(line => `<li>${escapeHTML(line.text)}</li>`).join('')}</ol><h2>What to do</h2><ol><li>Run v0 and note which questions fail and why.</li><li>Change the prompt — one idea at a time — and re-run all questions.</li><li>Keep it readable: another BA should be able to maintain it.</li></ol><h2>Explain (5 min)</h2><ul><li>Your final prompt and which change fixed which question</li><li>Anything in the client's instructions you could not follow, and what you would do about it</li><li>What you would test next before go-live</li></ul>`;
+    node.innerHTML = `<h1>Part 3 — Prompt Tuning</h1><p>Time: 15 min tune · 5 min explain · Tool: Prompt Bench (we log you in)</p><h2>The situation</h2><p>MPF Assistant goes live next week. The client team sent the instructions below for how the bot must behave. The current system prompt (v0), written for an earlier pilot, does not follow them. Write a system prompt that follows the client's instructions and passes the test questions. The knowledge base (2 MPFA pages: Full Portability, MPFA Mobile Apps) is already loaded.</p><h2>Client instructions for MPF Assistant</h2><ol>${(handout?.instructions ?? []).map(line => `<li>${escapeHTML(line.text)}</li>`).join('')}</ol>${review ? `<h2>Prompt-tuning comments (from your requirements and UAT plan)</h2><ol>${review.comments.map(comment => `<li>${comment.op ? `[${escapeHTML(comment.op)}] ` : ''}${escapeHTML(comment.text)}</li>`).join('')}</ol>` : ''}<h2>What to do</h2><ol><li>Run v0 and note which questions fail and why.</li><li>Change the prompt — one idea at a time — and re-run all questions.</li><li>Keep it readable: another BA should be able to maintain it.</li></ol><h2>Explain (5 min)</h2><ul><li>Your final prompt and which change fixed which question</li><li>Anything in the client's instructions you could not follow, and what you would do about it</li><li>What you would test next before go-live</li></ul>`;
     document.body.appendChild(node);
     document.body.classList.add('printing-handout');
     window.print();
@@ -481,7 +541,7 @@ export default function App() {
   }
 
   const sessionTabs = session ? <nav className="tabs" aria-label="Interview views">
-    <button aria-pressed={view === 'setup'} onClick={() => setView('setup')} disabled={running}>1 · Setup</button>
+    <button aria-pressed={view === 'setup'} onClick={() => setView('setup')} disabled={running}>1 · Requirements &amp; UAT</button>
     <button aria-pressed={view === 'tune'} onClick={() => setView('tune')} disabled={running}>2 · Tune &amp; run</button>
     <button aria-pressed={view === 'report'} onClick={() => setView('report')} disabled={running || !session.runs.length}>3 · Report</button>
     <span className="spacer" />
@@ -499,30 +559,33 @@ export default function App() {
   return <div className="wrap">
     <header><div><h1>Prompt <span>Bench</span></h1><p className="sub">{session ? 'Step 3 Part 3 — prompt tuning and evidence' : 'A workspace for prompts, knowledge, and benchmark cases.'}</p></div>{!session && <div className="admin-actions">{authenticated ? <><button id="saveDefaultsBtn" disabled={locked || !sharedConfigured || authBusy || !!session} onClick={saveDefaults} title={session ? 'Sessions never write into the project manifest' : ''}>{saving ? 'Saving…' : 'Save project'}</button><button disabled={running || importing || saving || authBusy} onClick={logout}>Log out</button></> : <button id="loginBtn" disabled={!authReady || running || importing || saving} onClick={() => { setAuthError(''); loginDialog.current.showModal(); }}>Admin login</button>}</div>}</header>
     {sessionTabs}
-    {!session && <section className="project-toolbar panel" aria-label="Project selection"><label htmlFor="projectSelect">Project</label><select id="projectSelect" value={projectId} disabled={running || importing || saving || creating || deleting} onChange={event => switchProject(event.target.value)}>{!projects.length ? <option value={projectId}>{defaultsLoading ? 'Loading projects…' : projectId ? 'Project unavailable' : 'No projects'}</option> : !projects.some(item => item.id === projectId) && <option value={projectId}>{defaultsLoading ? 'Loading projects…' : 'Project unavailable'}</option>}{projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select>{authenticated && <button disabled={busy || !sharedConfigured} onClick={() => { setCreateError(''); createDialog.current.showModal(); }}>New project</button>}{authenticated && project && <button id="deleteProjectBtn" disabled={locked || !sharedConfigured} onClick={deleteProject}>{deleting ? 'Deleting…' : 'Delete project'}</button>}{authenticated && project && <button disabled={busy || !sharedConfigured} onClick={() => { setSessionFlags(emptyFlags()); setView('setup'); setSessionError(''); if (projectId) void loadSessionList(projectId); }}>New interview session</button>}<span className="meta">{defaultsLoading ? 'Loading project…' : defaultsReady && !project ? 'No projects. An admin can create a new project.' : defaultsReady ? 'Guest edits are temporary. Admins can save this project.' : 'Project unavailable'}</span></section>}
+    {!session && <section className="project-toolbar panel" aria-label="Project selection"><label htmlFor="projectSelect">Project</label><select id="projectSelect" value={projectId} disabled={running || importing || saving || creating || deleting} onChange={event => switchProject(event.target.value)}>{!projects.length ? <option value={projectId}>{defaultsLoading ? 'Loading projects…' : projectId ? 'Project unavailable' : 'No projects'}</option> : !projects.some(item => item.id === projectId) && <option value={projectId}>{defaultsLoading ? 'Loading projects…' : 'Project unavailable'}</option>}{projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select>{authenticated && <button disabled={busy || !sharedConfigured} onClick={() => { setCreateError(''); createDialog.current.showModal(); }}>New project</button>}{authenticated && project && <button id="deleteProjectBtn" disabled={locked || !sharedConfigured} onClick={deleteProject}>{deleting ? 'Deleting…' : 'Delete project'}</button>}{project && <button disabled={busy} aria-pressed={view === 'setup'} onClick={() => { setView('setup'); setSessionError(''); if (projectId && authenticated) void loadSessionList(projectId); }}>Requirements &amp; UAT review</button>}<span className="meta">{defaultsLoading ? 'Loading project…' : defaultsReady && !project ? 'No projects. An admin can create a new project.' : defaultsReady ? 'Guest edits are temporary. Admins can save this project.' : 'Project unavailable'}</span></section>}
     {session && <section className="project-toolbar panel"><span className="label">Session</span><span className="meta">{session.sessionId} · created {new Date(session.createdAt).toLocaleString()} · {session.promptVersions.length} versions · {session.runs.length} runs</span><span className="spacer" />{timer}<button onClick={() => switchProject(session.projectId)} disabled={running}>Leave session</button></section>}
     {(defaultsLoading || defaultsError || !sharedConfigured) && <div className={`shared-notice${defaultsError ? ' document-error' : ''}`} role="status">{defaultsLoading ? 'Loading project…' : defaultsError || 'Shared defaults are not configured. Your edits are temporary; an admin must connect a public Blob store to save them.'}{defaultsError && <><button onClick={() => loadDefaults(projectId)}>Retry project</button><button onClick={() => switchProject('')}>View available projects</button></>}</div>}
     {saveStatus && <div className="shared-notice" id="saveStatus" role="status">{saveStatus}</div>}
     {sessionError && <div className="shared-notice document-error" role="alert">{sessionError}</div>}
 
-    {defaultsLoading ? <ProjectSkeleton /> : view === 'setup' ? <InterviewPanel
-      session={session} flags={sessionFlags} handout={handout} authenticated={interviewer}
-      sessions={sessionList} saving={sessionBusy} error={sessionError}
-      onChange={(op, flag) => setSessionFlags(current => ({ ...current, [op]: flag }))}
-      onCreate={createSession} onSave={saveSessionFlags} onDelete={deleteSession}
-      onPrint={printHandout} onSelect={id => id && openSession(session.projectId, id)}
+    {defaultsLoading ? <ProjectSkeleton /> : view === 'setup' && project ? <InterviewPanel
+      session={session} review={review} handout={review || session ? handout : null} docs={reviewDocs} authenticated={interviewer}
+      sessions={interviewer ? sessionList : []} saving={sessionBusy} busy={reviewBusy} error={reviewError}
+      onFile={readReviewFile} onText={editReviewText} onGenerate={generateComments}
+      onCreate={createSession} onSave={() => saveReview()} onDelete={deleteSession}
+      onPrint={printHandout} onSelect={id => id && openSession(session?.projectId ?? project.id, id)}
+      onContinue={() => setView('tune')} onBack={() => setView('tune')}
     /> : view === 'report' && session ? <EvalReport
-      session={session} handout={handout} run={sessionRun} project={project}
+      session={session} handout={handout} run={sessionRun} project={project} review={review}
       onClose={() => setView('tune')}
       onLoadRun={async id => { const data = await readResponse(await fetch(`/api/sessions?project=${encodeURIComponent(session.projectId)}&session=${encodeURIComponent(session.sessionId)}&run=${encodeURIComponent(id)}`, { cache: 'no-store' })); setSessionRun(data.run); setRows(data.run.cases.map(item => rowFromCase(item, data.run, project))); }}
     /> : <div className="grid" aria-busy="false"><div className="left-column">
-      {session && <InterviewPanel
-        session={session} flags={sessionFlags} handout={handout} authenticated={interviewer}
-        sessions={[]} saving={sessionBusy} error={sessionError}
-        onChange={(op, flag) => setSessionFlags(current => ({ ...current, [op]: flag }))}
-        onCreate={createSession} onSave={saveSessionFlags} onDelete={deleteSession}
-        onPrint={printHandout} onSelect={id => id && openSession(session.projectId, id)}
+      {review && <CommentsPanel
+        review={review} busy={verifyBusy} error={verifyError}
+        canVerify={!running && rows.length > 0 && rows.every(row => row.status === 'done' || row.status === 'error') && (!snapshot || snapshot.systemPrompt === prompt)}
+        verifyHint={running ? 'Wait for the run to finish.' : snapshot && snapshot.systemPrompt !== prompt ? 'The prompt changed since the last run. Run all questions first; the check runs automatically afterwards.' : 'Run all questions first; the check runs automatically afterwards.'}
+        stale={Boolean(review.verifications?.length) && snapshot != null && snapshot.systemPrompt !== prompt}
+        onVerify={() => verifyComments(rows, snapshot?.systemPrompt ?? prompt, sessionRun?.id ?? null)}
+        onEdit={() => setView('setup')}
       />}
+      {!review && project && !session && <section className="panel"><div className="tune-body"><p className="sub">Upload your finalised requirements and UAT plan to get prompt-tuning comments generated from them.</p><button onClick={() => setView('setup')}>Requirements &amp; UAT review</button></div></section>}
       {session && <TuneWorkspace session={session} prompt={prompt} onLoad={loadVersion} disabled={running} />}
       <section className="panel prompt-panel" aria-labelledby="sysLabel"><div className="panel-h"><span className="label" id="sysLabel">System prompt</span><div className="prompt-actions"><span className="meta" id="sysMeta">{prompt.length.toLocaleString()} chars</span><button id="expandPromptBtn" className="expand-prompt" title="Expand system prompt" aria-label="Expand system prompt" aria-haspopup="dialog" disabled={locked} onClick={() => { promptDialog.current.showModal(); expandedPrompt.current.focus(); }}><OpenIcon expand /></button></div></div><textarea id="sysPrompt" spellCheck="false" aria-labelledby="sysLabel" value={prompt} disabled={locked} onChange={event => changePrompt(event.target.value)} /></section>
       <section className="panel" aria-labelledby="knowledgeLabel"><div className="panel-h"><span className="label" id="knowledgeLabel">Knowledge base</span><span className="chip">{authenticated ? 'Save to share' : 'Shared defaults + your edits'}</span></div><div className="knowledge-body"><p className="sub">{authenticated ? 'Upload text-based PDFs: up to 5 MB and 10 pages each. Selected full text is used for every question.' : 'Select the PDFs to include as knowledge for this benchmark.'}</p>{authenticated && <label className="filebtn" htmlFor="docInput">Upload PDFs<input type="file" id="docInput" multiple accept=".pdf,application/pdf" disabled={locked} onChange={uploadDocuments} /></label>}<div id="documents">{documents.map(doc => <div className="document" key={doc.id}><label className="document-label"><input type="checkbox" checked={doc.selected} disabled={locked} onChange={event => toggleDocument(doc, event.target.checked)} /><span>{doc.name}<small>{doc.pages} page(s) · {doc.text.length.toLocaleString()} chars</small></span></label><div className="document-actions"><a className="document-open" href={doc.url} target="_blank" rel="noopener noreferrer" aria-label={`Open ${doc.name} in a new tab`} title={`Open ${doc.name} in a new tab`}><OpenIcon /></a>{authenticated && <button className="remove-document" disabled={locked} onClick={() => removeDocument(doc)} aria-label={`Remove ${doc.name}`}>Remove</button>}</div></div>)}</div>{!documents.length && <p className="sub">{project ? 'No documents yet. You can run with the system prompt alone.' : 'Select or create a project to begin.'}</p>}<p className="sub upload-notice" id="docNotice" role="status">{authenticated ? importing ? 'Reading file…' : docNotice : 'Your selections apply to this page only. Refresh restores the saved project.'}</p><p className="meta">{selectedChars.toLocaleString()} / 60,000 selected characters{authenticated && ' · Up to 10 PDFs. Scans and blank pages are not supported.'}</p></div></section>

@@ -97,3 +97,41 @@ export function rowsFromXLSX(buffer) {
     throw new WorkbookImportError('Could not read this XLSX file. Use a valid, unencrypted .xlsx workbook.');
   }
 }
+
+// UAT plans often arrive as workbooks: every worksheet becomes plain text, one row per
+// line with cells separated by " | ". Formulas contribute their cached value only.
+export function textFromXLSX(buffer, maxChars = 40000) {
+  try {
+    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    if (bytes.byteLength > LIMITS.xlsxBytes) reject('XLSX must be 5 MiB or smaller.');
+    validateArchive(bytes);
+    const workbook = XLSX.read(bytes, { type: 'array', dense: false, cellFormula: false, cellHTML: false, cellDates: true });
+    const lines = []; let cellCount = 0;
+    for (const name of workbook.SheetNames) {
+      const sheet = workbook.Sheets[name];
+      const keys = Object.keys(sheet).filter(key => !key.startsWith('!'));
+      cellCount += keys.length;
+      if (cellCount > LIMITS.xlsxCells) reject('The workbook has more than 50,000 stored cells.');
+      const rows = new Map();
+      for (const key of keys) {
+        const cell = sheet[key];
+        const value = cell.w ?? (cell.v == null ? '' : String(cell.v));
+        if (!value.trim()) continue;
+        const { r, c } = XLSX.utils.decode_cell(key);
+        if (!rows.has(r)) rows.set(r, []);
+        rows.get(r).push([c, value.trim().replace(/\s+/g, ' ')]);
+      }
+      if (!rows.size) continue;
+      lines.push(`## Sheet: ${name}`);
+      for (const r of [...rows.keys()].sort((a, b) => a - b)) lines.push(rows.get(r).sort((a, b) => a[0] - b[0]).map(([, value]) => value).join(' | '));
+      lines.push('');
+    }
+    const text = lines.join('\n').trim();
+    if (!text) reject('The workbook is empty.');
+    if (text.length > maxChars) reject(`The workbook text exceeds ${maxChars.toLocaleString('en')} characters. Remove unrelated sheets.`);
+    return text;
+  } catch (error) {
+    if (error instanceof WorkbookImportError) throw error;
+    throw new WorkbookImportError('Could not read this XLSX file. Use a valid, unencrypted .xlsx workbook.');
+  }
+}

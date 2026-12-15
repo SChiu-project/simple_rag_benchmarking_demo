@@ -2,11 +2,14 @@ import React, { useMemo, useState } from 'react';
 import { summarizeRun } from '../lib/score.js';
 import { QUESTION_BY_ID, OP_IDS, OP_META, isStance } from '../lib/variant-bank.js';
 import { STATE_LABEL } from './InterviewPanel.jsx';
+import { latestVerification } from '../lib/review-core.js';
+
+const COMMENT_LABEL = { met: 'Met', partial: 'Partial', not_met: 'Not met', unscored: 'Unchecked' };
 
 const pct = value => `${value}%`;
 const short = (text = '', limit = 280) => text.length > limit ? `${text.slice(0, limit)}…` : text;
 
-export default function EvalReport({ session, handout, run, project, onClose, onLoadRun }) {
+export default function EvalReport({ session, handout, run, project, review = null, onClose, onLoadRun }) {
   const [includeJudge, setIncludeJudge] = useState(true);
   const summary = useMemo(() => summarizeRun(run, handout, { judge: includeJudge }), [run, handout, includeJudge]);
   if (!session) return null;
@@ -58,6 +61,33 @@ export default function EvalReport({ session, handout, run, project, onClose, on
       <ol className="handout-lines compact">
         {(handout?.instructions ?? []).map((line, index) => <li key={index} className={`line-${line.state}`}>{line.text}</li>)}
       </ol>
+
+      {review && (() => {
+        const latest = latestVerification(review);
+        const first = review.verifications?.[0] ?? null;
+        return <>
+          <h3>Prompt-tuning comments (generated from the candidate’s requirements and UAT plan)</h3>
+          <p className="sub">{review.summary} <span className="meta">Reviewed {new Date(review.at).toLocaleString()} · {review.model} · requirements {review.sources?.requirements?.name ?? 'pasted'} ({review.sources?.requirements?.chars ?? 0} chars) · UAT {review.sources?.uat?.name ?? 'pasted'} ({review.sources?.uat?.chars ?? 0} chars)</span></p>
+          <table className="flags-report">
+            <thead><tr><th>#</th><th>OP</th><th>Comment</th><th>First check</th><th>Latest check</th><th>Evidence</th></tr></thead>
+            <tbody>
+              {review.comments.map(comment => {
+                const now = latest?.results.find(item => item.id === comment.id);
+                const then = first?.results.find(item => item.id === comment.id);
+                return <tr key={comment.id}>
+                  <td>{comment.id}</td>
+                  <td>{comment.op ?? '—'}</td>
+                  <td>{comment.text}</td>
+                  <td>{then ? COMMENT_LABEL[then.status] : '—'}</td>
+                  <td><span className={`chip ${now?.status === 'met' ? 'done' : now?.status === 'not_met' ? 'error' : ''}`}>{now ? COMMENT_LABEL[now.status] : '—'}</span></td>
+                  <td className="meta">{now?.note || '—'}</td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+          <p className="sub">{latest ? `${latest.met}/${review.comments.length} comments met at the latest check (${review.verifications.length} checks).` : 'The comments were never checked against a run.'}</p>
+        </>;
+      })()}
 
       <h3>Open points and stances</h3>
       <table className="flags-report">

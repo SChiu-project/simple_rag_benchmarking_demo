@@ -9,3 +9,9 @@ export async function extractPDF(file, load = getDocument) {
   if (file.size > LIMITS.fileBytes) throw new Error('Each PDF must be 5 MB or smaller.');
   return extractPDFText(new Uint8Array(await file.arrayBuffer()), load);
 }
+
+// Candidate documents: longer, may include blank pages, never stored.
+export async function extractDocumentPDF(file, { maxPages = 40, maxChars } = {}, load = getDocument) {
+  if (file.size > LIMITS.fileBytes) throw new Error('Each PDF must be 5 MB or smaller.');
+  return extractPDFText(new Uint8Array(await file.arrayBuffer()), load, undefined, { maxPages, maxChars, allowBlank: true });
+}

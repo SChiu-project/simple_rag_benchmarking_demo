@@ -193,3 +193,20 @@ dialog::backdrop{background:#18211e66}dialog h2{margin:0 0 8px;font-size:20px}.m
   body.printing-handout #handout-print ol{padding-left:20pt;margin:0 0 8pt}
   body.printing-handout #handout-print li{margin-bottom:5pt;break-inside:avoid}
 }
+
+/* Requirements & UAT review: uploads, generated comments and their checks */
+.source-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+@media (max-width:900px){.source-grid{grid-template-columns:1fr}}
+.source-slot{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:8px;padding:12px;background:var(--bg);min-width:0}
+.source-h{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.source-text{min-height:180px;border:1px solid var(--line);border-radius:6px;padding:10px;font-size:12px}
+.review-summary{margin:0;padding:12px 16px;border-left:3px solid var(--accent);background:var(--bg);font-size:13px}
+.comment-list{margin:0;padding:12px 16px;list-style:none;display:grid;gap:10px}
+.comment-list li{border:1px solid var(--line);border-radius:6px;padding:10px 12px;background:var(--surface)}
+.comment-list li p{margin:4px 0 0;font-size:13px}
+.comment-list li.status-met{border-left:3px solid var(--ok)}
+.comment-list li.status-partial{border-left:3px solid var(--run)}
+.comment-list li.status-not_met{border-left:3px solid var(--bad)}
+.comment-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.comment-head b{font-family:var(--f-mono);font-size:12px}
+.comments-panel .comment-list{padding:0}
