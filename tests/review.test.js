@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { zipSync, strToU8 } from 'fflate';
 import { createReviewer, parseReview, cleanReview, validateCommentsBody, REVIEW_SYSTEM } from '../lib/review.js';
-import { flagsFromReview, normalizeReviewContent } from '../lib/review-core.js';
+import { flagsFromReview, normalizeReviewContent, normalizeVerification } from '../lib/review-core.js';
 import { buildHandout } from '../lib/handout.js';
 import { createSessions } from '../lib/sessions.js';
 import { ApiError } from '../lib/openrouter.js';
@@ -81,6 +81,11 @@ test('verify grades every comment and marks the ones the model skipped as unscor
   const comments = normalizeReviewContent(reviewJSON).comments;
   const result = await reviewer.verify({ comments, prompt: 'Never recommend funds.', cases: [{ id: '04', input: 'Which fund?', response: 'x'.repeat(5000) }] });
   assert.deepEqual(result.results.map(item => item.status), ['met', 'unscored']);
+  const split = normalizeVerification({ results: [
+    { id: 'C1', inPrompt: 'yes', answers: 'untested' }, { id: 'C2', inPrompt: 'yes', answers: 'broken' },
+    { id: 'C3', inPrompt: 'partly', answers: 'kept' }, { id: 'C4', inPrompt: 'no', answers: 'kept' },
+  ] }, ['C1', 'C2', 'C3', 'C4'].map(id => ({ id })));
+  assert.deepEqual(split.results.map(item => item.status), ['met', 'partial', 'partial', 'not_met'], 'an untested comment the prompt covers is met');
   assert.equal(result.met, 1);
   assert.equal(JSON.parse(sent.messages[1].content).testAnswers[0].answer.length, 2000);
   await assert.rejects(() => reviewer.verify({ comments, prompt: 'p', cases: [] }), /Run the benchmark/);
