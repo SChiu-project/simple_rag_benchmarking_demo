@@ -11,6 +11,11 @@ export default defineConfig(({ mode }) => {
   for (const [key, value] of Object.entries(env)) if (value) process.env[key] = value;
   return {
     plugins: [{
+      // Stamps the built page with the deployed commit so "is the live app running
+      // my push?" is one curl away. Vercel exposes the SHA to the build.
+      name: 'build-stamp',
+      transformIndexHtml: () => [{ tag: 'meta', attrs: { name: 'prompt-bench-build', content: (process.env.VERCEL_GIT_COMMIT_SHA || '').slice(0, 7) || 'dev' }, injectTo: 'head' }],
+    }, {
       name: 'local-api',
       configureServer(server) {
         server.middlewares.use(async (req, res, next) => {

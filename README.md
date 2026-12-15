@@ -96,9 +96,11 @@ The original standalone design is preserved in `Prompt Bench.html` as a historic
 
 ## Deployment
 
-The live app is the Vercel project `prompt-bench` (team `SiMori`), production URL `https://prompt-bench-seven.vercel.app`, storage in the public Blob store `prompt-bench-blob` (`hkg1`). It is deployed by `.github/workflows/deploy.yml` when `main` is pushed to `SChiu-project/simple_rag_benchmarking_demo`; that workflow needs the `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` repository secrets and skips itself while the token is missing. A laptop deploy (`npx vercel --prod`) still works and is what to use before the secrets exist.
+Production is `https://simple-rag-benchmarking-demo.vercel.app`, the Vercel project `simple-rag-benchmarking-demo` owned by the Vercel account `naivee`. It is wired to this repository (`SChiu-project/simple_rag_benchmarking_demo`): **a push to `main` deploys it**, in about 40 seconds, with no laptop involved. The built page carries `<meta name="prompt-bench-build" content="<short sha>">`, so `curl -s <url> | grep prompt-bench-build` says which commit is live.
 
-Production environment variables: `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET` (secrets, production only), `BLOB_READ_WRITE_TOKEN` (added by the Blob store connection), and `OPENROUTER_API_KEY` (plus `OPENROUTER_BASE_URL` when routing through the company gateway). Without the OpenRouter variables the app loads and saves projects but `/api/models` returns *"OpenRouter is not configured"* and no case can run. `BLOB_WEBHOOK_PUBLIC_KEY` is only needed for admin PDF uploads from the browser; the MPFA template stores its pages server-side and does not need it.
+Do not confuse this with `SChiu-project/Benchmarking-PromptTune`. That is a different application (Next.js, pnpm, `doc-search-benchmark`, CMS and Langfuse integration) with an unrelated history; pushing this Vite app there would break it.
+
+Required production environment variables: `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET` (at least 32 characters), `OPENROUTER_API_KEY`, plus either a connected **public** Blob store (`BLOB_READ_WRITE_TOKEN`, and `BLOB_WEBHOOK_PUBLIC_KEY` for browser PDF uploads) or a `BLOB_STORE_ID`. Without the OpenRouter variables the app loads but `/api/models` returns *"OpenRouter is not configured"* and no case can run. Without the Blob variables every save fails with *"Project storage is not configured"*, so the MPFA template cannot be created and sessions cannot be stored. All of these are changed in the Vercel dashboard and require a redeploy to take effect.
 
 ## Verification
 
