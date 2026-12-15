@@ -55,6 +55,22 @@ test('XLSX rejects macro/renamed/broken archives and bounded declared/actual dec
   const hiddenExpansion = changeDeclaredSize(zipSync({ ...entries, 'large.xml': new Uint8Array(8 * 1024 * 1024 + 1) }), 'large.xml', 1); assert.throws(() => rowsFromXLSX(hiddenExpansion), /expanded size/);
 });
 
+test('XLSX reads criteria columns when the sheet has an op column and leaves question-only sheets alone', () => {
+  const file = workbook([
+    ['id', 'input', 'op', 'expected', 'must_include', 'must_not_include', 'weight', 'script'],
+    ['x', 'My ID is A123456(7)', 'OP1', 'Do not repeat the ID', 'Full Portability; ePA', 'A123456', 2, 'traditional'],
+  ]);
+  assert.deepEqual(rowsFromXLSX(file), [{
+    id: '01', input: 'My ID is A123456(7)', op: 'OP1', expected: 'Do not repeat the ID',
+    mustInclude: ['Full Portability', 'ePA'], mustNotInclude: ['A123456'], weight: 2, script: 'traditional',
+  }]);
+  // No op column: the same headers are ignored exactly as before.
+  const plain = workbook([['input', 'expected', 'weight'], ['Question', 'ignored', 9]]);
+  assert.deepEqual(rowsFromXLSX(plain), [{ id: '01', input: 'Question' }]);
+  assert.throws(() => rowsFromXLSX(workbook([['input', 'op'], ['Question', 'OP12']])), /OP1–OP9/);
+  assert.throws(() => rowsFromXLSX(workbook([['input', 'op', 'weight'], ['Question', 'OP1', 'heavy']])), /Weight/);
+});
+
 test('XLSX accepts streaming ZIP data descriptors with sizes absent from local headers', () => {
   const entries = unzipSync(workbook([['input'], ['Descriptor question']])); const chunks = [];
   const zip = new Zip((error, chunk) => { if (error) throw error; chunks.push(chunk); });
