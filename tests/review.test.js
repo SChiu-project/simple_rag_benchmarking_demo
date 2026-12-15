@@ -57,6 +57,8 @@ test('comments call sends the documents as data at temperature 0, without the ex
   const review = await reviewer.comments({ requirements: 'REQ TEXT', uat: 'UAT TEXT', requirementsName: 'req.docx', uatName: 'uat.xlsx', prompt: 'v0' });
   assert.equal(sent.model, 'review/model');
   assert.equal(sent.temperature, 0);
+  assert.deepEqual(sent.response_format, { type: 'json_object' });
+  assert.equal(sent.reasoning.effort, 'low');
   assert.equal(sent.messages[0].content, REVIEW_SYSTEM);
   const user = JSON.parse(sent.messages[1].content);
   assert.equal(user.finalisedRequirements, 'REQ TEXT');
@@ -114,4 +116,9 @@ test('docx text keeps paragraphs and table cells', () => {
   assert.match(text, /UAT-01/);
   assert.match(text, /Q4/);
   assert.throws(() => textFromDocx(new Uint8Array([1, 2, 3])), /valid, unencrypted Word document/);
+});
+
+test('a review cut off by the output limit says so instead of failing to parse', async () => {
+  const reviewer = createReviewer({ getKey: () => 'key', fetchImpl: async () => Response.json({ choices: [{ finish_reason: 'length', message: { content: '{"summary":"cut' } }] }) });
+  await assert.rejects(() => reviewer.comments({ requirements: 'r', uat: 'u' }), /ran out of output tokens/);
 });
