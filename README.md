@@ -100,6 +100,8 @@ Production is `https://simple-rag-benchmarking-demo.vercel.app`, the Vercel proj
 
 Do not confuse this with `SChiu-project/Benchmarking-PromptTune`. That is a different application (Next.js, pnpm, `doc-search-benchmark`, CMS and Langfuse integration) with an unrelated history; pushing this Vite app there would break it.
 
+The live project uses the public Blob store `simple-rag-benchmarking-demo-blob` (`store_lwzkK5zDOWmayRZ6`, region `hkg1`), connected to Production and Preview, which supplies `BLOB_READ_WRITE_TOKEN`, `BLOB_STORE_ID`, and `BLOB_WEBHOOK_PUBLIC_KEY`. Reconnect that store if the project is ever recreated; the store region cannot be changed afterwards.
+
 Required production environment variables: `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET` (at least 32 characters), `OPENROUTER_API_KEY`, plus either a connected **public** Blob store (`BLOB_READ_WRITE_TOKEN`, and `BLOB_WEBHOOK_PUBLIC_KEY` for browser PDF uploads) or a `BLOB_STORE_ID`. Without the OpenRouter variables the app loads but `/api/models` returns *"OpenRouter is not configured"* and no case can run. Without the Blob variables every save fails with *"Project storage is not configured"*, so the MPFA template cannot be created and sessions cannot be stored. All of these are changed in the Vercel dashboard and require a redeploy to take effect.
 
 ## Verification
