@@ -58,7 +58,7 @@ test('comments call sends the documents as data at temperature 0, without the ex
   assert.equal(sent.model, 'review/model');
   assert.equal(sent.temperature, 0);
   assert.deepEqual(sent.response_format, { type: 'json_object' });
-  assert.equal(sent.reasoning.effort, 'low');
+  assert.deepEqual(sent.reasoning, { enabled: false });
   assert.equal(sent.messages[0].content, REVIEW_SYSTEM);
   const user = JSON.parse(sent.messages[1].content);
   assert.equal(user.finalisedRequirements, 'REQ TEXT');
