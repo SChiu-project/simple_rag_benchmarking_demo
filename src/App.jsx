@@ -294,8 +294,8 @@ export default function App() {
     const sequence = loadSequence.current;
     setCreating(true); setCreateError(''); const form = event.currentTarget;
     try {
-      const form = new FormData(form);
-      const data = await readResponse(await fetch('/api/defaults', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'create', name: form.get('name'), template: form.get('template') }) }));
+      const fields = new FormData(form);
+      const data = await readResponse(await fetch('/api/defaults', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'create', name: fields.get('name'), template: fields.get('template') }) }));
       if (sequence !== loadSequence.current) return;
       setProjects(data.projects); createDialog.current.close(); form.reset(); switchProject(data.project.id);
     } catch (error) { if (sequence === loadSequence.current) setCreateError(error.message); }
