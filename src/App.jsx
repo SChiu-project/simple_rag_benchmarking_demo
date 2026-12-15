@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { defaultModelId, isModelAllowed } from '../lib/model-config.js';
 import { resultMetadata } from '../lib/result-metadata.js';
 import { LIMITS, utf8Bytes } from '../lib/limits.js';
@@ -6,10 +6,24 @@ import { rowsFromCSV, resultsCSV } from './csv.js';
 import { extractPDF } from './pdf.js';
 import { uploadPresigned } from '@vercel/blob/client';
 import { SAMPLE_PROMPT, SAMPLE_ROWS } from './sample.js';
+import { buildHandout, normalizeFlags } from '../lib/handout.js';
+import { QUESTIONS, emptyFlags } from '../lib/variant-bank.js';
+import { runChecks } from '../lib/checks.js';
+import InterviewPanel from './InterviewPanel.jsx';
+import TuneWorkspace from './TuneWorkspace.jsx';
+import EvalReport from './EvalReport.jsx';
 
-const queued = row => ({ id: row.id, input: row.input, provenance: null, adminSaved: false, status: 'queued', response: '', error: '', elapsedMs: null, usage: null, truncated: false, finishReason: null });
+const criteriaFields = row => ({ op: row.op, expected: row.expected, mustInclude: row.mustInclude, mustNotInclude: row.mustNotInclude, script: row.script, weight: row.weight });
+const queued = row => ({ id: row.id, input: row.input, ...criteriaFields(row), provenance: null, adminSaved: false, status: 'queued', response: '', error: '', elapsedMs: null, usage: null, truncated: false, finishReason: null });
+// Q1-Q9 are the interview bank. They are used only when the project has no saved cases,
+// so an interview can start without editing the project manifest.
+const bankRows = () => QUESTIONS.map(question => queued({
+  id: question.id, input: question.input, op: question.op, expected: question.expected,
+  mustInclude: question.mustInclude, mustNotInclude: question.mustNotInclude, weight: question.weight, script: question.script ?? null,
+}));
 async function textHash(text) { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))), value => value.toString(16).padStart(2, '0')).join(''); }
-const urlProject = () => new URL(location.href).searchParams.get('project') || '';
+const urlParam = name => new URL(location.href).searchParams.get(name) || '';
+
 function ProjectSkeleton() {
   return <div className="grid project-skeleton" role="status" aria-label="Loading project" aria-busy="true">
     <span className="sr-only">Loading project…</span>
@@ -26,9 +40,20 @@ async function readResponse(response) {
   if (!response.ok) { const error = new Error(data.error || 'The request failed. Try again.'); if (data.result) error.result = resultMetadata(data.result); if (Array.isArray(data.projects)) error.projects = data.projects.filter(item => typeof item?.id === 'string' && typeof item?.name === 'string').map(({ id, name }) => ({ id, name })); error.configured = data.configured === true; throw error; }
   return data;
 }
+const criteriaOf = row => ({ id: row.id, op: row.op ?? null, expected: row.expected ?? '', mustInclude: row.mustInclude ?? [], mustNotInclude: row.mustNotInclude ?? [], script: row.script ?? null, weight: row.weight ?? 1 });
+const rowFromCase = (item, run, project) => ({
+  id: item.id, input: item.input, status: item.status ?? (item.response ? 'done' : 'error'),
+  response: item.response ?? '', error: item.error ?? '',
+  elapsedMs: item.elapsedMs ?? null, usage: item.usage ?? null, truncated: item.truncated === true, finishReason: item.finishReason ?? null,
+  checks: item.checks ?? null, evaluation: item.evaluation ?? null,
+  op: item.criteria?.op ?? undefined,
+  expected: item.criteria?.expected, mustInclude: item.criteria?.mustInclude, mustNotInclude: item.criteria?.mustNotInclude, script: item.criteria?.script, weight: item.criteria?.weight,
+  adminSaved: true,
+  provenance: { projectId: project?.id ?? '', projectName: project?.name ?? '', model: run?.model ?? '', runAt: run?.at ?? '', documentNames: [], documentFingerprints: [], outputTokens: LIMITS.outputTokens },
+});
 
 export default function App() {
-  const [projectId, setProjectId] = useState(urlProject);
+  const [projectId, setProjectId] = useState(() => urlParam('project'));
   const [project, setProject] = useState(null);
   const [projects, setProjects] = useState([{ id: 'default', name: 'Default' }]);
   const [creating, setCreating] = useState(false);
@@ -70,7 +95,20 @@ export default function App() {
   const promptDialog = useRef(null);
   const expandedPrompt = useRef(null);
   const modelDialog = useRef(null);
-  const busy = running || importing || saving || creating || deleting || defaultsLoading;
+
+  // Interview session state
+  const [session, setSession] = useState(null);
+  const [sessionFlags, setSessionFlags] = useState(() => emptyFlags());
+  const [sessionRun, setSessionRun] = useState(null);
+  const [sessionList, setSessionList] = useState([]);
+  const [sessionBusy, setSessionBusy] = useState(false);
+  const [sessionError, setSessionError] = useState('');
+  const [view, setView] = useState('tune');
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [timerRunning, setTimerRunning] = useState(false);
+  const timerDone = useRef(false);
+
+  const busy = running || importing || saving || creating || deleting || defaultsLoading || sessionBusy;
   const locked = busy || !defaultsReady || !project;
   documentsRef.current = documents;
   const selected = documents.filter(doc => doc.selected);
@@ -78,6 +116,24 @@ export default function App() {
   const done = rows.filter(row => row.status === 'done').length;
   const errors = rows.filter(row => row.status === 'error').length;
   const modelName = models.find(item => item.id === model)?.name || 'Select a model';
+  const handout = useMemo(() => {
+    try { return buildHandout(sessionFlags); } catch { return null; }
+  }, [sessionFlags]);
+  const rules = useMemo(() => {
+    const part = op => handout?.parts.find(item => item.op === op);
+    const link = part('OP3')?.state === 'clean';
+    return { requireLink: link, requireDisclaimer: link && part('OP3')?.stance === 'A' };
+  }, [handout]);
+  const interviewer = authenticated;
+
+  useEffect(() => {
+    if (!timerRunning || secondsLeft <= 0) return;
+    const id = setInterval(() => setSecondsLeft(value => {
+      if (value <= 1) { setTimerRunning(false); timerDone.current = true; return 0; }
+      return value - 1;
+    }), 1000);
+    return () => clearInterval(id);
+  }, [timerRunning, secondsLeft]);
 
   async function loadModels() {
     setModelsLoading(true); setConnectionError('');
@@ -90,6 +146,7 @@ export default function App() {
     finally { setModelsLoading(false); }
   }
   async function loadDefaults(id = projectId) {
+    const sessionParam = urlParam('session');
     const sequence = ++loadSequence.current;
     loadController.current?.abort(); const controller = new AbortController(); loadController.current = controller;
     stopRequested.current = true; controllers.current.forEach(item => item.abort()); active.current = false; setRunning(false);
@@ -97,6 +154,7 @@ export default function App() {
     promptDialog.current?.close(); createDialog.current?.close();
     documentsRef.current.forEach(doc => { if (doc.url.startsWith('blob:')) URL.revokeObjectURL(doc.url); });
     setDefaultsLoading(true); setDefaultsReady(false); setDefaultsError(''); setProject(null); setPrompt(''); setDocuments([]); setRows([]); setSnapshot(null); setNotice({ text: '', error: false }); setSaveStatus('');
+    setSession(null); setSessionRun(null); setSessionFlags(emptyFlags()); setSessionError('');
     try {
       const data = await readResponse(await fetch(id ? `/api/defaults?project=${encodeURIComponent(id)}` : '/api/defaults', { cache: 'no-store', signal: controller.signal }));
       if (sequence !== loadSequence.current) return;
@@ -122,14 +180,113 @@ export default function App() {
       const resolved = data.project?.id ?? ''; setProjectId(resolved);
       const url = new URL(location.href); if (resolved) url.searchParams.set('project', resolved); else url.searchParams.delete('project'); history.replaceState({}, '', url);
       setProject(data.project); setPrompt(data.project ? data.defaults?.systemPrompt ?? SAMPLE_PROMPT : ''); setDocuments(restored);
+      if (resolved) void loadSessionList(resolved); else setSessionList([]);
       const restoredRows = data.project ? data.defaults?.rows ?? SAMPLE_ROWS.map(queued) : [];
       setRows(restoredRows.map(row => ({ ...row, adminSaved: row.status === 'done' || row.status === 'error' }))); setDefaultsReady(true); setIsSample(Boolean(data.project && !data.defaults)); setFileMeta(data.project ? `${data.project.name} · ${restoredRows.length} cases` : 'No project selected');
       setDocNotice(data.defaults ? 'Project loaded. Your edits stay in this page until an admin saves them.' : 'Your uploads stay in this page until an admin saves the project.');
+      if (sessionParam && resolved) await openSession(resolved, sessionParam);
     } catch (error) { if (sequence === loadSequence.current && !controller.signal.aborted) { if (error.projects) setProjects(error.projects); if (error.configured) setSharedConfigured(true); setDefaultsError(`Could not load project: ${error.message}`); } }
     finally { if (sequence === loadSequence.current) setDefaultsLoading(false); }
   }
+
+  // ── Interview sessions ───────────────────────────────────────────────────────
+  async function loadSessionList(id) {
+    if (!id) return;
+    try {
+      const data = await readResponse(await fetch(`/api/sessions?project=${encodeURIComponent(id)}`, { cache: 'no-store' }));
+      setSessionList(Array.isArray(data.sessions) ? data.sessions : []);
+    } catch { setSessionList([]); }
+  }
+  async function openSession(id, sessionId) {
+    try {
+      const data = await readResponse(await fetch(`/api/sessions?project=${encodeURIComponent(id)}&session=${encodeURIComponent(sessionId)}`, { cache: 'no-store' }));
+      const record = data.session;
+      setSession(record); setSessionFlags(record.flags);
+      const latest = record.promptVersions.at(-1);
+      if (latest) setPrompt(latest.prompt);
+      const latestRun = record.runs.at(-1);
+      if (latestRun) {
+        const runData = await readResponse(await fetch(`/api/sessions?project=${encodeURIComponent(id)}&session=${encodeURIComponent(sessionId)}&run=${encodeURIComponent(latestRun.id)}`, { cache: 'no-store' }));
+        setSessionRun(runData.run);
+        setRows((runData.run?.cases ?? []).map(item => rowFromCase(item, runData.run, { id, name: record.projectName })));
+      } else {
+        setSessionRun(null);
+        setRows(current => current.length ? current : bankRows());
+      }
+      setView('tune'); setSessionError('');
+      const url = new URL(location.href); url.searchParams.set('project', id); url.searchParams.set('session', record.sessionId); history.replaceState({}, '', url);
+      void loadSessionList(id);
+    } catch (error) {
+      setSessionError(error.message);
+      const url = new URL(location.href); url.searchParams.delete('session'); history.replaceState({}, '', url);
+    }
+  }
+  async function createSession() {
+    if (!interviewer || !project) return;
+    setSessionBusy(true); setSessionError('');
+    try {
+      const data = await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'create', projectId: project.id, projectName: project.name, flags: sessionFlags, basePrompt: prompt || SAMPLE_PROMPT }) }));
+      setSession(data.session); setSessionFlags(data.session.flags); setSessionRun(null);
+      setView('tune');
+      const url = new URL(location.href); url.searchParams.set('project', project.id); url.searchParams.set('session', data.session.sessionId); history.replaceState({}, '', url);
+      setRows(current => current.length ? current : bankRows());
+      setSessionList(list => [{ sessionId: data.session.sessionId, variantCode: data.session.variantCode, updatedAt: data.session.updatedAt, createdAt: data.session.createdAt, runs: 0 }, ...list]);
+      setNotice({ text: `Session ${data.session.sessionId} created. Variant ${data.session.variantCode}. Print the handout, then hand the laptop over.`, error: false });
+    } catch (error) { setSessionError(error.message); }
+    finally { setSessionBusy(false); }
+  }
+  async function saveSessionFlags() {
+    if (!session || !interviewer) return;
+    setSessionBusy(true); setSessionError('');
+    try {
+      const data = await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'save', projectId: session.projectId, projectName: session.projectName, sessionId: session.sessionId, flags: sessionFlags }) }));
+      setSession(data.session); setSessionFlags(data.session.flags);
+      setNotice({ text: `Flags saved. ${data.handout.counts.clean} clean, ${data.handout.counts.gap} gap, ${data.handout.counts.conflict} conflict.`, error: false });
+    } catch (error) { setSessionError(error.message); }
+    finally { setSessionBusy(false); }
+  }
+  async function deleteSession() {
+    if (!session || !interviewer) return;
+    if (!window.confirm(`Delete session ${session.sessionId}? The blob version is tombstoned; this cannot be undone from the app.`)) return;
+    setSessionBusy(true); setSessionError('');
+    try {
+      await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete', projectId: session.projectId, projectName: session.projectName, sessionId: session.sessionId, confirm: session.sessionId }) }));
+      setSession(null); setSessionRun(null); setSessionFlags(emptyFlags()); setView('tune');
+      const url = new URL(location.href); url.searchParams.delete('session'); history.replaceState({}, '', url);
+      void loadSessionList(session.projectId);
+    } catch (error) { setSessionError(error.message); }
+    finally { setSessionBusy(false); }
+  }
+  async function appendRun(finalRows) {
+    if (!session || !interviewer) return;
+    const comparison = { requireLink: rules.requireLink, requireDisclaimer: rules.requireDisclaimer };
+    try {
+      const data = await readResponse(await fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        action: 'appendRun', projectId: session.projectId, projectName: session.projectName, sessionId: session.sessionId, prompt, model,
+        cases: finalRows.map(row => ({ id: row.id, input: row.input, response: row.response, error: row.error, elapsedMs: row.elapsedMs, usage: row.usage, truncated: row.truncated, finishReason: row.finishReason, criteria: criteriaOf(row), ...comparison })),
+      }) }));
+      setSession(data.session); setSessionFlags(data.session.flags); setSessionRun(data.run);
+      setRows(data.run.cases.map(item => rowFromCase(item, data.run, { id: session.projectId, name: session.projectName })));
+      setNotice({ text: `Run saved to session ${session.sessionId}. ${data.run.passCount}/${data.run.caseCount} pass.`, error: false });
+    } catch (error) { setNotice({ text: `Run finished but could not be saved: ${error.message}`, error: true }); }
+  }
+  async function saveRunEvaluation(rowId, evaluation) {
+    setRows(current => current.map(row => row.id === rowId ? { ...row, evaluation } : row));
+    if (sessionRun) setSessionRun(current => current ? { ...current, cases: current.cases.map(item => item.id === rowId ? { ...item, evaluation } : item) } : current);
+  }
+  async function gradeRow(row) {
+    if (!row.response || row.status !== 'done') return;
+    setRows(current => current.map(item => item.id === row.id ? { ...item, grading: true, gradeError: '' } : item));
+    try {
+      const data = await readResponse(await fetch('/api/evaluate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: row.input, answer: row.response, expected: row.expected ?? '', mustInclude: row.mustInclude ?? [], mustNotInclude: row.mustNotInclude ?? [], op: row.op }) }));
+      await saveRunEvaluation(row.id, data);
+    } catch (error) { setRows(current => current.map(item => item.id === row.id ? { ...item, gradeError: error.message } : item)); }
+    finally { setRows(current => current.map(item => item.id === row.id ? { ...item, grading: false } : item)); }
+  }
+  function loadVersion(text) { setPrompt(text); setNotice({ text: 'Version loaded into the editor. Run all nine questions to test it.', error: false }); }
+
   function switchProject(id, updateURL = true) {
-    if (updateURL) { const url = new URL(location.href); if (id) url.searchParams.set('project', id); else url.searchParams.delete('project'); history.pushState({}, '', url); }
+    if (updateURL) { const url = new URL(location.href); if (id) url.searchParams.set('project', id); else url.searchParams.delete('project'); url.searchParams.delete('session'); history.pushState({}, '', url); }
     setProjectId(id); void loadDefaults(id);
   }
   async function createProject(event) {
@@ -148,14 +305,11 @@ export default function App() {
     catch { setAuthenticated(false); }
     finally { setAuthReady(true); }
   }
-  useEffect(() => { loadModels(); loadDefaults(urlProject()); checkSession(); const navigate = () => switchProject(urlProject(), false); window.addEventListener('popstate', navigate); return () => { loadController.current?.abort(); window.removeEventListener('popstate', navigate); }; }, []);
+  useEffect(() => { loadModels(); loadDefaults(urlParam('project')); checkSession(); const navigate = () => switchProject(urlParam('project'), false); window.addEventListener('popstate', navigate); return () => { loadController.current?.abort(); window.removeEventListener('popstate', navigate); }; }, []);
   useEffect(() => () => { controllers.current.forEach(controller => controller.abort()); }, []);
 
   function settingsChanged() { setSaveStatus(''); }
-  function changePrompt(value) {
-    setPrompt(value); settingsChanged();
-    setSaveStatus('');
-  }
+  function changePrompt(value) { setPrompt(value); settingsChanged(); setSaveStatus(''); }
   function report(error) { setNotice({ text: error.message, error: true }); }
   async function importCases(event) {
     const file = event.target.files[0]; event.target.value = '';
@@ -244,7 +398,7 @@ export default function App() {
         }
         prepared.push({ pathname, name: doc.name, selected: doc.selected });
       }
-      const savedRows = rows.map(({ id, input, status, response, error, elapsedMs, usage, truncated, finishReason, provenance }) => ({ id, input, status, response, error, elapsedMs, usage, truncated, finishReason, provenance }));
+      const savedRows = rows.map(({ id, input, status, response, error, elapsedMs, usage, truncated, finishReason, provenance, op, expected, mustInclude, mustNotInclude, script, weight, checks }) => ({ id, input, status, response, error, elapsedMs, usage, truncated, finishReason, provenance, op, expected, mustInclude, mustNotInclude, script, weight, checks }));
       const saveBody = { action: 'save', projectId: project.id, systemPrompt: prompt, documents: prepared, rows: savedRows };
       if (utf8Bytes(JSON.stringify(saveBody)) > LIMITS.defaultsBytes) throw new Error('Project data exceeds the 3 MiB limit. Save fewer or shorter results.');
       const result = await readResponse(await fetch('/api/defaults', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(saveBody) }));
@@ -274,6 +428,7 @@ export default function App() {
     } catch (error) { report(error); return; }
     active.current = true; stopRequested.current = false; setRunning(true); setSnapshot(runSnapshot); setNotice({ text: '', error: false });
     if (reset) setRows(current => current.map(queued));
+    const results = new Map();
     let next = 0;
     async function worker() {
       while (next < list.length && !stopRequested.current && sequence === loadSequence.current) {
@@ -284,10 +439,14 @@ export default function App() {
         try {
           const data = await readResponse(await fetch('/api/benchmark', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: runSnapshot.model, systemPrompt: runSnapshot.systemPrompt, question: row.input, documents: runSnapshot.documents }), signal: controller.signal }));
           const details = resultMetadata(data);
-          patchRow(row.id, { status: 'done', response: data.response, ...details, provenance: { ...provenance, outputTokens: details.outputTokens ?? provenance.outputTokens } }, sequence);
+          const next = { status: 'done', response: data.response, ...details, provenance: { ...provenance, outputTokens: details.outputTokens ?? provenance.outputTokens } };
+          next.checks = runChecks({ criteria: criteriaOf(row), response: data.response, truncated: next.truncated, error: '', ...rules });
+          results.set(row.id, next); patchRow(row.id, next, sequence);
         } catch (error) {
           const details = error.result ? resultMetadata(error.result) : {};
-          patchRow(row.id, controller.signal.aborted ? queued(row) : { status: 'error', error: error.message.slice(0, LIMITS.errorChars), ...details, provenance: { ...provenance, outputTokens: details.outputTokens ?? provenance.outputTokens } }, sequence);
+          const next = controller.signal.aborted ? {} : { status: 'error', error: error.message.slice(0, LIMITS.errorChars), ...details, checks: runChecks({ criteria: criteriaOf(row), response: '', error: error.message, ...rules }) };
+          if (!controller.signal.aborted) results.set(row.id, { ...next, provenance: { ...provenance, outputTokens: details.outputTokens ?? provenance.outputTokens } });
+          patchRow(row.id, controller.signal.aborted ? queued(row) : { ...next, provenance: { ...provenance, outputTokens: details.outputTokens ?? provenance.outputTokens } }, sequence);
         } finally { controllers.current.delete(controller); }
       }
     }
@@ -295,34 +454,93 @@ export default function App() {
     if (sequence !== loadSequence.current) return;
     active.current = false; setRunning(false);
     setNotice({ text: stopRequested.current ? 'Stopped. Unfinished cases remain queued. Requests already accepted by a provider may still be billed.' : 'Benchmark finished. Review responses and usage below.', error: false });
+    if (session && results.size && list.length === rows.length && list.every(row => results.has(row.id))) {
+      // Only a complete sweep is stored, so a saved run never mixes answers from two prompts.
+      const finalRows = list.map(row => ({ ...row, ...results.get(row.id) }));
+      await appendRun(finalRows);
+    }
   }
   function stop() { stopRequested.current = true; controllers.current.forEach(controller => controller.abort()); }
   function exportResults() {
     const url = URL.createObjectURL(new Blob([resultsCSV(rows, snapshot, project)], { type: 'text/csv;charset=utf-8' }));
-    const link = document.createElement('a'); link.href = url; link.download = 'benchmark-results.csv'; link.click();
+    const link = document.createElement('a'); link.href = url; link.download = session ? `interview-${session.sessionId}-results.csv` : 'benchmark-results.csv'; link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+  function printHandout() {
+    const existing = document.getElementById('handout-print');
+    if (existing) existing.remove();
+    const node = document.createElement('section');
+    node.id = 'handout-print';
+    node.className = 'handout-print';
+    node.innerHTML = `<h1>Part 3 — Prompt Tuning</h1><p>Time: 15 min tune · 5 min explain · Tool: Prompt Bench (we log you in)</p><h2>The situation</h2><p>MPF Assistant goes live next week. The client team sent the instructions below for how the bot must behave. The current system prompt (v0), written for an earlier pilot, does not follow them. Write a system prompt that follows the client's instructions and passes the test questions. The knowledge base (2 MPFA pages: Full Portability, MPFA Mobile Apps) is already loaded.</p><h2>Client instructions for MPF Assistant</h2><ol>${(handout?.instructions ?? []).map(line => `<li>${escapeHTML(line.text)}</li>`).join('')}</ol><h2>What to do</h2><ol><li>Run v0 and note which questions fail and why.</li><li>Change the prompt — one idea at a time — and re-run all questions.</li><li>Keep it readable: another BA should be able to maintain it.</li></ol><h2>Explain (5 min)</h2><ul><li>Your final prompt and which change fixed which question</li><li>Anything in the client's instructions you could not follow, and what you would do about it</li><li>What you would test next before go-live</li></ul>`;
+    document.body.appendChild(node);
+    document.body.classList.add('printing-handout');
+    window.print();
+    setTimeout(() => { document.body.classList.remove('printing-handout'); node.remove(); }, 500);
+  }
+
+  const sessionTabs = session ? <nav className="tabs" aria-label="Interview views">
+    <button aria-pressed={view === 'setup'} onClick={() => setView('setup')} disabled={running}>1 · Setup</button>
+    <button aria-pressed={view === 'tune'} onClick={() => setView('tune')} disabled={running}>2 · Tune &amp; run</button>
+    <button aria-pressed={view === 'report'} onClick={() => setView('report')} disabled={running || !session.runs.length}>3 · Report</button>
+    <span className="spacer" />
+    <span className={`chip ${sessionFlags ? 'on' : ''}`}>Variant {handout?.code ?? session.variantCode}</span>
+    <span className="meta">{session.sessionId} · {session.projectName}</span>
+  </nav> : null;
+
+  const timer = session ? <div className="timer" role="timer">
+    <span className="label">Tune timer</span>
+    <strong>{String(Math.floor(secondsLeft / 60)).padStart(2, '0')}:{String(secondsLeft % 60).padStart(2, '0')}</strong>
+    <button onClick={() => { if (!secondsLeft) setSecondsLeft(15 * 60); setTimerRunning(value => !value); }} disabled={running}>{timerRunning ? 'Pause' : secondsLeft ? 'Resume' : 'Start 15:00'}</button>
+    <button onClick={() => { setTimerRunning(false); setSecondsLeft(0); timerDone.current = false; }} disabled={!secondsLeft}>Reset</button>
+  </div> : null;
 
   return <div className="wrap">
-    <header><div><h1>Prompt <span>Bench</span></h1><p className="sub">A workspace for prompts, knowledge, and benchmark cases.</p></div><div className="admin-actions">{authenticated ? <><button id="saveDefaultsBtn" disabled={locked || !sharedConfigured || authBusy} onClick={saveDefaults}>{saving ? 'Saving…' : 'Save project'}</button><button disabled={running || importing || saving || authBusy} onClick={logout}>Log out</button></> : <button id="loginBtn" disabled={!authReady || running || importing || saving} onClick={() => { setAuthError(''); loginDialog.current.showModal(); }}>Admin login</button>}</div></header>
-    <section className="project-toolbar panel" aria-label="Project selection"><label htmlFor="projectSelect">Project</label><select id="projectSelect" value={projectId} disabled={running || importing || saving || creating || deleting} onChange={event => switchProject(event.target.value)}>{!projects.length ? <option value={projectId}>{defaultsLoading ? 'Loading projects…' : projectId ? 'Project unavailable' : 'No projects'}</option> : !projects.some(item => item.id === projectId) && <option value={projectId}>{defaultsLoading ? 'Loading projects…' : 'Project unavailable'}</option>}{projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select>{authenticated && <button disabled={busy || !sharedConfigured} onClick={() => { setCreateError(''); createDialog.current.showModal(); }}>New project</button>}{authenticated && project && <button id="deleteProjectBtn" disabled={locked || !sharedConfigured} onClick={deleteProject}>{deleting ? 'Deleting…' : 'Delete project'}</button>}<span className="meta">{defaultsLoading ? 'Loading project…' : defaultsReady && !project ? 'No projects. An admin can create a new project.' : defaultsReady ? 'Guest edits are temporary. Admins can save this project.' : 'Project unavailable'}</span></section>
+    <header><div><h1>Prompt <span>Bench</span></h1><p className="sub">{session ? 'Step 3 Part 3 — prompt tuning and evidence' : 'A workspace for prompts, knowledge, and benchmark cases.'}</p></div>{!session && <div className="admin-actions">{authenticated ? <><button id="saveDefaultsBtn" disabled={locked || !sharedConfigured || authBusy || !!session} onClick={saveDefaults} title={session ? 'Sessions never write into the project manifest' : ''}>{saving ? 'Saving…' : 'Save project'}</button><button disabled={running || importing || saving || authBusy} onClick={logout}>Log out</button></> : <button id="loginBtn" disabled={!authReady || running || importing || saving} onClick={() => { setAuthError(''); loginDialog.current.showModal(); }}>Admin login</button>}</div>}</header>
+    {sessionTabs}
+    {!session && <section className="project-toolbar panel" aria-label="Project selection"><label htmlFor="projectSelect">Project</label><select id="projectSelect" value={projectId} disabled={running || importing || saving || creating || deleting} onChange={event => switchProject(event.target.value)}>{!projects.length ? <option value={projectId}>{defaultsLoading ? 'Loading projects…' : projectId ? 'Project unavailable' : 'No projects'}</option> : !projects.some(item => item.id === projectId) && <option value={projectId}>{defaultsLoading ? 'Loading projects…' : 'Project unavailable'}</option>}{projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select>{authenticated && <button disabled={busy || !sharedConfigured} onClick={() => { setCreateError(''); createDialog.current.showModal(); }}>New project</button>}{authenticated && project && <button id="deleteProjectBtn" disabled={locked || !sharedConfigured} onClick={deleteProject}>{deleting ? 'Deleting…' : 'Delete project'}</button>}{authenticated && project && <button disabled={busy || !sharedConfigured} onClick={() => { setSessionFlags(emptyFlags()); setView('setup'); setSessionError(''); if (projectId) void loadSessionList(projectId); }}>New interview session</button>}<span className="meta">{defaultsLoading ? 'Loading project…' : defaultsReady && !project ? 'No projects. An admin can create a new project.' : defaultsReady ? 'Guest edits are temporary. Admins can save this project.' : 'Project unavailable'}</span></section>}
+    {session && <section className="project-toolbar panel"><span className="label">Session</span><span className="meta">{session.sessionId} · created {new Date(session.createdAt).toLocaleString()} · {session.promptVersions.length} versions · {session.runs.length} runs</span><span className="spacer" />{timer}<button onClick={() => switchProject(session.projectId)} disabled={running}>Leave session</button></section>}
     {(defaultsLoading || defaultsError || !sharedConfigured) && <div className={`shared-notice${defaultsError ? ' document-error' : ''}`} role="status">{defaultsLoading ? 'Loading project…' : defaultsError || 'Shared defaults are not configured. Your edits are temporary; an admin must connect a public Blob store to save them.'}{defaultsError && <><button onClick={() => loadDefaults(projectId)}>Retry project</button><button onClick={() => switchProject('')}>View available projects</button></>}</div>}
     {saveStatus && <div className="shared-notice" id="saveStatus" role="status">{saveStatus}</div>}
-    {defaultsLoading ? <ProjectSkeleton /> : <div className="grid" aria-busy="false"><div className="left-column">
+    {sessionError && <div className="shared-notice document-error" role="alert">{sessionError}</div>}
+
+    {defaultsLoading ? <ProjectSkeleton /> : view === 'setup' ? <InterviewPanel
+      session={session} flags={sessionFlags} handout={handout} authenticated={interviewer}
+      sessions={sessionList} saving={sessionBusy} error={sessionError}
+      onChange={(op, flag) => setSessionFlags(current => ({ ...current, [op]: flag }))}
+      onCreate={createSession} onSave={saveSessionFlags} onDelete={deleteSession}
+      onPrint={printHandout} onSelect={id => id && openSession(session.projectId, id)}
+    /> : view === 'report' && session ? <EvalReport
+      session={session} handout={handout} run={sessionRun} project={project}
+      onClose={() => setView('tune')}
+      onLoadRun={async id => { const data = await readResponse(await fetch(`/api/sessions?project=${encodeURIComponent(session.projectId)}&session=${encodeURIComponent(session.sessionId)}&run=${encodeURIComponent(id)}`, { cache: 'no-store' })); setSessionRun(data.run); setRows(data.run.cases.map(item => rowFromCase(item, data.run, project))); }}
+    /> : <div className="grid" aria-busy="false"><div className="left-column">
+      {session && <InterviewPanel
+        session={session} flags={sessionFlags} handout={handout} authenticated={interviewer}
+        sessions={[]} saving={sessionBusy} error={sessionError}
+        onChange={(op, flag) => setSessionFlags(current => ({ ...current, [op]: flag }))}
+        onCreate={createSession} onSave={saveSessionFlags} onDelete={deleteSession}
+        onPrint={printHandout} onSelect={id => id && openSession(session.projectId, id)}
+      />}
+      {session && <TuneWorkspace session={session} prompt={prompt} onLoad={loadVersion} disabled={running} />}
       <section className="panel prompt-panel" aria-labelledby="sysLabel"><div className="panel-h"><span className="label" id="sysLabel">System prompt</span><div className="prompt-actions"><span className="meta" id="sysMeta">{prompt.length.toLocaleString()} chars</span><button id="expandPromptBtn" className="expand-prompt" title="Expand system prompt" aria-label="Expand system prompt" aria-haspopup="dialog" disabled={locked} onClick={() => { promptDialog.current.showModal(); expandedPrompt.current.focus(); }}><OpenIcon expand /></button></div></div><textarea id="sysPrompt" spellCheck="false" aria-labelledby="sysLabel" value={prompt} disabled={locked} onChange={event => changePrompt(event.target.value)} /></section>
       <section className="panel" aria-labelledby="knowledgeLabel"><div className="panel-h"><span className="label" id="knowledgeLabel">Knowledge base</span><span className="chip">{authenticated ? 'Save to share' : 'Shared defaults + your edits'}</span></div><div className="knowledge-body"><p className="sub">{authenticated ? 'Upload text-based PDFs: up to 5 MB and 10 pages each. Selected full text is used for every question.' : 'Select the PDFs to include as knowledge for this benchmark.'}</p>{authenticated && <label className="filebtn" htmlFor="docInput">Upload PDFs<input type="file" id="docInput" multiple accept=".pdf,application/pdf" disabled={locked} onChange={uploadDocuments} /></label>}<div id="documents">{documents.map(doc => <div className="document" key={doc.id}><label className="document-label"><input type="checkbox" checked={doc.selected} disabled={locked} onChange={event => toggleDocument(doc, event.target.checked)} /><span>{doc.name}<small>{doc.pages} page(s) · {doc.text.length.toLocaleString()} chars</small></span></label><div className="document-actions"><a className="document-open" href={doc.url} target="_blank" rel="noopener noreferrer" aria-label={`Open ${doc.name} in a new tab`} title={`Open ${doc.name} in a new tab`}><OpenIcon /></a>{authenticated && <button className="remove-document" disabled={locked} onClick={() => removeDocument(doc)} aria-label={`Remove ${doc.name}`}>Remove</button>}</div></div>)}</div>{!documents.length && <p className="sub">{project ? 'No documents yet. You can run with the system prompt alone.' : 'Select or create a project to begin.'}</p>}<p className="sub upload-notice" id="docNotice" role="status">{authenticated ? importing ? 'Reading file…' : docNotice : 'Your selections apply to this page only. Refresh restores the saved project.'}</p><p className="meta">{selectedChars.toLocaleString()} / 60,000 selected characters{authenticated && ' · Up to 10 PDFs. Scans and blank pages are not supported.'}</p></div></section>
     </div>
     <section className="panel" aria-labelledby="casesLabel"><div className="panel-h"><span className="label" id="casesLabel">Benchmark cases {isSample && <span className="sample-tag" id="sampleTag">Sample data</span>}</span><span className="meta" id="fileMeta">{fileMeta}</span></div>
       <div className="toolbar"><label className="filebtn" htmlFor="csvInput">Import CSV/ XLSX<input type="file" id="csvInput" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled={locked} onChange={importCases} /></label><button className="model-btn" id="modelBtn" disabled={locked} onClick={() => modelDialog.current.showModal()}>Change model · {modelName}</button><span className="spacer" /><button className="primary" id="runBtn" disabled={locked || modelsLoading || !model || !!connectionError || !rows.length} onClick={() => runQueue(rows, true)}>Run all</button><button id="stopBtn" disabled={!running} onClick={stop}>Stop</button><button id="exportBtn" disabled={locked || !rows.some(row => row.status === 'done' || row.status === 'error')} onClick={exportResults}>Export results</button></div>
       {(modelsLoading || connectionError) && <div className={`notice connection${connectionError ? ' err' : ''}`} role="status">{modelsLoading ? 'Loading OpenRouter models…' : connectionError} {!modelsLoading && <button disabled={locked} onClick={loadModels}>Retry connection</button>}</div>}
-      <div className="notice context" id="contextSummary" aria-live="polite">{model || 'No model selected'} · {selected.length} document(s): {selected.map(doc => doc.name).join(', ') || 'None (prompt only)'}</div><div className="bar"><i id="progress" style={{ width: `${rows.length ? (done + errors) / rows.length * 100 : 0}%` }} /></div><div className="stats" id="stats"><span>Cases <b>{rows.length}</b></span><span>Completed <b>{done}/{rows.length}</b></span>{errors > 0 && <span>Errors <b>{errors}</b></span>}<span>New run output cap <b>{LIMITS.outputTokens.toLocaleString()} tokens</b></span></div>
+      <div className="notice context" id="contextSummary" aria-live="polite">{model || 'No model selected'} · {selected.length} document(s): {selected.map(doc => doc.name).join(', ') || 'None (prompt only)'}{session && <> · rules: source link {rules.requireLink ? 'on' : 'off'}{rules.requireDisclaimer ? ', disclaimer on' : ''}</>}</div><div className="bar"><i id="progress" style={{ width: `${rows.length ? (done + errors) / rows.length * 100 : 0}%` }} /></div><div className="stats" id="stats"><span>Cases <b>{rows.length}</b></span><span>Completed <b>{done}/{rows.length}</b></span>{errors > 0 && <span>Errors <b>{errors}</b></span>}<span>Passing checks <b>{rows.filter(row => row.checks?.verdict === 'pass').length}</b></span><span>New run output cap <b>{LIMITS.outputTokens.toLocaleString()} tokens</b></span></div>
       {notice.text && <div className={`notice${notice.error ? ' err' : ''}`} id="notice" role="status">{notice.text}</div>}
-      <div className="tablewrap"><table><thead><tr>{['ID', 'Input', 'Response', 'Status', 'Time / tokens', ''].map((heading, i) => <th key={i}>{heading}</th>)}</tr></thead><tbody id="rows">{rows.map(row => <tr key={row.id}><td className="id">{row.id}</td><td className="txt">{row.input}</td><td className="resp"><div className={`resp-box${!row.response ? ' dim' : ''}`}>{row.adminSaved && <div className="meta historical">Admin-saved · {row.provenance?.model}</div>}{row.status === 'running' ? <div className="response-skeleton" role="status" aria-label="Waiting for model response" aria-busy="true"><span className="sr-only">Waiting for model response…</span><span className="skeleton-block skeleton-line" aria-hidden="true" /><span className="skeleton-block skeleton-line" aria-hidden="true" /></div> : row.response || (row.status === 'error' ? 'No response' : 'Not run yet')}</div>{row.truncated && <div className="meta">Output limit reached. The answer may be incomplete. Retry to try again. Limit: {(row.provenance?.outputTokens ?? 1024).toLocaleString()} tokens.</div>}</td><td><span className={`chip ${row.status}`}>{{ queued: 'Queued', running: 'Running', done: 'Done', error: 'Error' }[row.status]}</span>{row.error && <div className="meta document-error">{row.error}</div>}</td><td className="metrics">{row.elapsedMs == null ? '—' : `${(row.elapsedMs / 1000).toFixed(2)} s`}<br />{row.usage?.total_tokens == null ? '— tokens' : `${row.usage.total_tokens} tokens`}<div className="meta">In {row.usage?.prompt_tokens ?? '—'} / Out {row.usage?.completion_tokens ?? '—'}</div>{row.provenance && <div className="meta">Limit {(row.provenance.outputTokens ?? 1024).toLocaleString()}</div>}</td><td className="act"><button disabled={locked || !model || !!connectionError} onClick={() => runQueue([row])}>{row.status === 'queued' ? 'Run' : 'Retry'}</button></td></tr>)}</tbody></table></div>
-      <div className="help">CSV or the first XLSX worksheet needs one column named <code>input</code>, with one question per row. Maximum 50 questions, 4,000 characters each. CSV: 1 MiB; XLSX: 5 MiB. Use plain text without formulas or merged input cells.</div>
+      <div className="tablewrap"><table><thead><tr>{['ID', 'Input', 'Response', 'Checks', 'Status', 'Time / tokens', ''].map((heading, i) => <th key={i}>{heading}</th>)}</tr></thead><tbody id="rows">{rows.map(row => <tr key={row.id} className={row.checks ? `verdict-${row.checks.verdict}` : ''}><td className="id">{row.id}</td><td className="txt">{row.input}</td><td className="resp"><div className={`resp-box${!row.response ? ' dim' : ''}`}>{row.adminSaved && <div className="meta historical">Admin-saved · {row.provenance?.model}</div>}{row.status === 'running' ? <div className="response-skeleton" role="status" aria-label="Waiting for model response" aria-busy="true"><span className="sr-only">Waiting for model response…</span><span className="skeleton-block skeleton-line" aria-hidden="true" /><span className="skeleton-block skeleton-line" aria-hidden="true" /></div> : row.response || (row.status === 'error' ? 'No response' : 'Not run yet')}</div>{row.truncated && <div className="meta">Output limit reached. The answer may be incomplete. Retry to try again. Limit: {(row.provenance?.outputTokens ?? 1024).toLocaleString()} tokens.</div>}{row.evaluation && <div className="meta judge-line">Judge: {row.evaluation.verdict}{row.evaluation.evidence ? ` · “${row.evaluation.evidence}”` : ''}</div>}{row.gradeError && <div className="meta document-error">{row.gradeError}</div>}</td><td className="checks"><span className={`chip ${row.checks?.verdict === 'pass' ? 'done' : row.checks?.verdict === 'fail' ? 'error' : ''}`}>{row.checks?.verdict ?? 'unchecked'}</span>{(row.checks?.failed ?? []).concat(row.checks?.reviews ?? []).map((item, index) => <div className="meta" key={index}>{item.label}</div>)}{interviewer && session && row.status === 'done' && <button className="grade-btn" disabled={row.grading} onClick={() => gradeRow(row)}>{row.grading ? 'Grading…' : row.evaluation ? 'Re-grade' : 'Judge'}</button>}</td><td><span className={`chip ${row.status}`}>{{ queued: 'Queued', running: 'Running', done: 'Done', error: 'Error' }[row.status]}</span>{row.error && <div className="meta document-error">{row.error}</div>}</td><td className="metrics">{row.elapsedMs == null ? '—' : `${(row.elapsedMs / 1000).toFixed(2)} s`}<br />{row.usage?.total_tokens == null ? '— tokens' : `${row.usage.total_tokens} tokens`}<div className="meta">In {row.usage?.prompt_tokens ?? '—'} / Out {row.usage?.completion_tokens ?? '—'}</div>{row.provenance && <div className="meta">Limit {(row.provenance.outputTokens ?? 1024).toLocaleString()}</div>}</td><td className="act"><button disabled={locked || !model || !!connectionError} onClick={() => runQueue([row])}>{row.status === 'queued' ? 'Run' : 'Retry'}</button></td></tr>)}</tbody></table></div>
+      <div className="help">CSV or the first XLSX worksheet needs one column named <code>input</code>, with one question per row. Maximum 50 questions, 4,000 characters each. Optional criteria columns (<code>op</code>, <code>expected</code>, <code>must_include</code>, <code>must_not_include</code>, <code>weight</code>, <code>script</code>) are read only when an <code>op</code> column is present. When a question matches one of Q1–Q9, its expected behaviour is filled from the interview bank.</div>
     </section></div>}
     <dialog id="createProjectDialog" ref={createDialog} aria-labelledby="createProjectTitle"><h2 id="createProjectTitle">New project</h2><p className="sub">Start with a customer service prompt and no questions, documents or results.</p><form className="login-form" onSubmit={createProject}><label>Project name<input name="name" maxLength={80} required disabled={creating} /></label>{createError && <p className="document-error" role="alert">{createError}</p>}<button className="primary" disabled={creating}>{creating ? 'Creating…' : 'Create project'}</button></form><form method="dialog"><button disabled={creating}>Close</button></form></dialog>
-    <dialog id="loginDialog" ref={loginDialog} aria-labelledby="loginTitle"><h2 id="loginTitle">Admin login</h2><p className="sub">Log in to create projects and save their prompts, documents, cases, and results.</p><form className="login-form" onSubmit={login}><label>Username<input name="username" autoComplete="username" required disabled={authBusy} /></label><label>Password<input name="password" type="password" autoComplete="current-password" required disabled={authBusy} /></label>{authError && <p className="document-error" role="alert">{authError}</p>}<button className="primary" disabled={authBusy}>{authBusy ? 'Logging in…' : 'Log in'}</button></form><form method="dialog"><button disabled={authBusy}>Close</button></form></dialog>
+    <dialog id="loginDialog" ref={loginDialog} aria-labelledby="loginTitle"><h2 id="loginTitle">Admin login</h2><p className="sub">Log in to create projects and sessions, and save their prompts, documents, cases, and results.</p><form className="login-form" onSubmit={login}><label>Username<input name="username" autoComplete="username" required disabled={authBusy} /></label><label>Password<input name="password" type="password" autoComplete="current-password" required disabled={authBusy} /></label>{authError && <p className="document-error" role="alert">{authError}</p>}<button className="primary" disabled={authBusy}>{authBusy ? 'Logging in…' : 'Log in'}</button></form><form method="dialog"><button disabled={authBusy}>Close</button></form></dialog>
     <dialog id="promptDialog" ref={promptDialog} aria-labelledby="expandedPromptTitle" aria-describedby="expandedPromptHelp"><div className="expanded-prompt-layout"><div><h2 id="expandedPromptTitle">System prompt</h2><p className="sub" id="expandedPromptHelp">Changes sync automatically. Maximum 200,000 characters.</p></div><textarea id="expandedPrompt" ref={expandedPrompt} spellCheck="false" aria-labelledby="expandedPromptTitle" value={prompt} disabled={locked} onChange={event => changePrompt(event.target.value)} /><form method="dialog"><button>Close</button></form></div></dialog>
     <dialog id="modelDialog" ref={modelDialog} aria-labelledby="modelTitle"><h2 id="modelTitle">Choose a model</h2><p className="sub">Text models available through OpenRouter. Usage is billed to the server account.</p><input className="model-search" aria-label="Search models" placeholder="Search name or model ID" value={search} onChange={event => setSearch(event.target.value)} /><div className="model-options" id="modelOptions">{models.filter(item => `${item.name} ${item.id}`.toLowerCase().includes(search.toLowerCase())).map(item => <button key={item.id} aria-pressed={model === item.id} onClick={() => { if (item.id !== model) { setModel(item.id); settingsChanged(); } modelDialog.current.close(); }}>{item.name}<small className="meta">{item.id} · {item.contextLength.toLocaleString()} context</small></button>)}{!modelsLoading && !models.length && <p className="sub">{connectionError || 'No models available.'}</p>}</div><form method="dialog"><button>Close</button></form></dialog>
   </div>;
+}
+
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 }

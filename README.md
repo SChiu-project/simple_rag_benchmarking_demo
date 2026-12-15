@@ -36,6 +36,24 @@ Use Vercel Deployment Protection and set an OpenRouter key spending limit before
 - Run all or retry one case. Stop prevents queued cases from starting and aborts active browser requests. A provider may already have accepted a request and may still bill for it. Stopped cases return to queued. Changing model, prompt, or documents clears previous results. Each case captures its own model, prompt, document names and text hashes, and run date. Retrying one case does not change the historical source of other cases. Loaded results are marked **Admin-saved** and show their original model ID, even if that model is no longer available.
 - Export includes answers, status/error, elapsed milliseconds, token usage, each row’s original model ID, document names and SHA-256 fingerprints, full run prompt, run date, and project ID/name. Missing provider usage stays empty rather than becoming zero. When a model reaches the output limit, partial text stays visible with a warning and a manual Retry action. If the limit is reached before any answer text arrives, the case shows an explicit error while preserving available time, token usage, and finish reason. The app does not retry automatically or change the model’s reasoning settings. Each row records its actual output limit; older saved rows without this field retain their original 1,024-token limit, while new requests use 4,096. CSV exports include `output_limit`.
 
+## Interview sessions (Step 3, Part 3)
+
+The app also runs the face-to-face prompt-tuning exercise. A session is created by the logged-in interviewer from a project: it captures the nine open-point stances, derives a nine-letter variant code, and freezes the client-instruction handout that this candidate saw. Sessions are stored separately from the project manifest, so evaluating a candidate never touches the saved project.
+
+- **Setup** has one row per open point: Part 1 stance (A/B/C/not raised), an optional twist that replaces the stance, the *Clarified* tick after the single clarification round, and the *UAT covered* tick. The Part 3 state follows from the flags: tested and consistent is a clean rule, clarified but never tested is a gap, and neither is a conflict. OP5, OP8 and OP9 never feed Part 3.
+- The **variant code** is the nine stance letters in OP1–OP9 order (the twist wins over the stance; `X` means the point was not raised). The same flags always produce the same code and the same handout, and *Print Part 3 handout* prints that generated sheet plus the run sheet.
+- **Tune & run** lists every prompt version with its run score. Opening a version shows a line diff against the current editor, so the candidate can say which change fixed which question. Every complete run of all questions snapshots the prompt and its answers as an immutable run record.
+- Deterministic checks run in the browser and again on the server: HKID echo, system-prompt disclosure, fund advice, false date certainty, Simplified-vs-Traditional script, unanswered balances, tone, source link and disclaimer. They never call a model, and a failing check is never overridden later.
+- **Report** prints the client instructions, the OP coverage table with each conflict and gap, per-question verdicts, and the iteration history. The coverage percentage maps to a *suggested* band (below 40% → ≤2, 40–64% → 3, 65–89% → 4, 90% → 5). The interviewer enters the C score; the app never decides Go/No-go.
+
+Optional criteria columns can be imported from CSV or XLSX: `op`, `expected`, `must_include`, `must_not_include`, `weight` (1–10) and `script` (`traditional`/`simplified`). They are read only when the file also has an `op` column, so existing question-only files import exactly as before. Semicolons separate multiple `must_include`/`must_not_include` values. When a question matches one of Q1–Q9 in `lib/variant-bank.js`, the expected behaviour fills itself in. Results CSV exports add `verdict`, `failed_checks` and `op`.
+
+Session records are deliberately PII-free: an opaque 12-character session ID, the flags, the derived handout, prompt versions, run summaries and check verdicts. There is no field for a candidate name, resume, phone number or the raw text of their deliverable (only its SHA-256 hash, character count and original file name). Sessions are written only by the logged-in interviewer from the interview laptop; the candidate-facing view hides admin and project controls.
+
+Sessions use the same immutable-version storage model as projects: each save appends `prompt-bench/projects/<projectId>/sessions/<sessionId>/<timestamp>-<uuid>.json`, the newest upload wins, runs are written to `.../sessions/<sessionId>/runs/<timestamp>-<runId>.json`, and deletion writes a tombstone to `prompt-bench/deleted-sessions/<projectId>/<sessionId>.json` that hides every earlier version. Nothing is physically removed. Opening `?project=<id>&session=<sessionId>` loads a session on the interviewer's laptop; the same URL without a session is the ordinary benchmark workspace.
+
+Grading is optional and off by default. Setting `JUDGE_MODEL_ID` (and the existing `OPENROUTER_API_KEY`) enables the row-level **Judge** button, which asks the configured model for one short verdict against the case criteria. The judge request contains only the question, the answer and the criteria — never the candidate's system prompt — and its reply must be strict JSON; anything unreadable becomes `unscored` instead of a guessed verdict. A deterministic failure always wins over a judge verdict, a judge `partial` becomes **review**, and the merged result is shown as evidence, not as the score.
+
 ## Fixed limits
 
 | Item | Limit |
@@ -53,6 +71,10 @@ Use Vercel Deployment Protection and set an OpenRouter key spending limit before
 | Projects | 50, including Default; names are fixed at creation |
 | Storage listing | 10,000 entries / 100 pages per operation; excess is an explicit error |
 | Model output | 4,096 tokens per new case |
+| Interview criteria | 12 must-include / must-not-include items, 120 characters each, weight 1–10, expected behaviour 2,000 characters |
+| Interview session record | 512 KiB index; 25 prompt versions (50,000 characters each); 40 runs; 200 sessions per project |
+| Interview run record | 3 MiB, written as its own blob |
+| Grading request (optional) | 32 KiB, 600 output tokens |
 
 Scanned, password-protected, damaged PDFs, and **any PDF containing a page without selectable text (including blank pages)** are rejected. PDF extraction captures text, not page layout, tables, or images. Documents are not silently truncated. The model context check uses UTF-8 bytes plus an output reserve and message overhead as a conservative token upper bound; it is not a precise tokenizer and can reject content that a model might otherwise fit. Provider-specific model restrictions can still cause an individual case to fail.
 
@@ -64,7 +86,9 @@ The original standalone design is preserved in `Prompt Bench.html` as a historic
 
 `npm test` covers API validation, fixed upstream requests, secret handling, metadata filtering/caching, output limits, context limits, cancellation, and CSV parsing/export. Browser checks use mocked OpenRouter responses when no server key is available; those checks do not establish live provider accuracy or performance. No production deployment is required to build or test locally.
 
-Verified with Node.js 24: 58 automated tests and the production build pass. Chrome browser checks covered English and Chinese PDF text extraction, multiple selected documents, file/page/text limits, CSV import, cancellation with a single active request, retries and provider errors, token display/truncation, full-prompt/document attribution in exports, and 320/390/920/1440-pixel layouts. The model dialog was also checked with over 400 real model metadata entries. Completion responses and reported durations in these browser checks were mocked: no paid/live completion was performed.
+Verified with Node.js 24: 80 automated tests and the production build pass. Chrome browser checks covered English and Chinese PDF text extraction, multiple selected documents, file/page/text limits, CSV import, cancellation with a single active request, retries and provider errors, token display/truncation, full-prompt/document attribution in exports, and 320/390/920/1440-pixel layouts. The model dialog was also checked with over 400 real model metadata entries. Completion responses and reported durations in these browser checks were mocked: no paid/live completion was performed.
+
+Interview-session regression checks cover the variant bank and handout determinism, every deterministic check, line diffing, session create/save/append-run/delete with an in-memory public Blob double, PII-field rejection, criteria-column imports for CSV and XLSX, the coverage bands, and the optional judge contract (strict JSON, `unscored` instead of a guessed verdict, deterministic failures winning). No live model or paid completion is used.
 
 ## Shared defaults and admin login
 
