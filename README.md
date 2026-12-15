@@ -94,6 +94,12 @@ Sending a benchmark shares the selected extracted PDF text, system prompt, and q
 
 The original standalone design is preserved in `Prompt Bench.html` as a historical prototype. The running application is `src/App.jsx`.
 
+## Deployment
+
+The live app is the Vercel project `prompt-bench` (team `SiMori`), production URL `https://prompt-bench-seven.vercel.app`, storage in the public Blob store `prompt-bench-blob` (`hkg1`). It is deployed by `.github/workflows/deploy.yml` when `main` is pushed to `SChiu-project/simple_rag_benchmarking_demo`; that workflow needs the `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` repository secrets and skips itself while the token is missing. A laptop deploy (`npx vercel --prod`) still works and is what to use before the secrets exist.
+
+Production environment variables: `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET` (secrets, production only), `BLOB_READ_WRITE_TOKEN` (added by the Blob store connection), and `OPENROUTER_API_KEY` (plus `OPENROUTER_BASE_URL` when routing through the company gateway). Without the OpenRouter variables the app loads and saves projects but `/api/models` returns *"OpenRouter is not configured"* and no case can run. `BLOB_WEBHOOK_PUBLIC_KEY` is only needed for admin PDF uploads from the browser; the MPFA template stores its pages server-side and does not need it.
+
 ## Verification
 
 `npm test` covers API validation, fixed upstream requests, secret handling, metadata filtering/caching, output limits, context limits, cancellation, and CSV parsing/export. Browser checks use mocked OpenRouter responses when no server key is available; those checks do not establish live provider accuracy or performance. No production deployment is required to build or test locally.

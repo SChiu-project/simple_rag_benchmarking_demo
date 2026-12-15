@@ -1,0 +1,6 @@
+Prompts Bench deployment admin credentials
+URL: https://prompt-bench-sable.vercel.app (see deploy output)
+Username: admin
+Password: 0XXNE3geU1kFCq_OrJ-f
+Session secret: nqcCvf9pmFCxb6c3dIVzqRzVc0zuDy1e16nfZAnPcgxNsUG0
+Generated: 2026-12-15T11:22:37Z

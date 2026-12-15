@@ -1,0 +1,49 @@
+name: Deploy to Vercel
+
+# Pushing to this repository's main branch deploys production. The deployment is the
+# Vercel project `prompt-bench` (team SiMori); this workflow is what makes the
+# SChiu-project repository, not a laptop, the source of the live app.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   VERCEL_TOKEN       https://vercel.com/account/tokens (scope: si-mori)
+#   VERCEL_ORG_ID      team_DtxZvvQbSWE0kS4cVQTbwvbs
+#   VERCEL_PROJECT_ID  prj_yrInKyX4iiAeAaf7XgvAdtrqqrHD
+#
+# Until VERCEL_TOKEN exists the deploy step skips itself with a notice, so a push
+# never produces a red run for a missing secret.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Deploy
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          if [ -z "$VERCEL_TOKEN" ]; then
+            echo "::notice::VERCEL_TOKEN is not set yet - skipping the deployment."
+            exit 0
+          fi
+          npm install --global vercel@latest
+          vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+          vercel build --prod --token="$VERCEL_TOKEN"
+          vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
