@@ -6,3 +6,6 @@ dist/
 .DS_Store
 coverage/
 .vercel
+
+# Local admin secrets pulled/created during deployment setup
+.secrets/
